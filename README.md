@@ -60,6 +60,7 @@ This starter includes everything needed to run `gemini-4-live` out of the box wi
 - **[gemini_live_adapter.py](gemini_live_adapter.py):** stdlib-only TLS WebSocket adapter that binds a structured `mud_turn` function declaration so `gemini-4-live` returns clean JSON commands directly without generating audio tokens.
 - **Built-in `< 64K/min` TPM Guard (`SlidingWindowTPMGuard`):** a cross-process file-locked **65-second sliding window** (`state/.gemini-live-tpm.json`) capped at **`52,000` conservative TPM** (hard ceiling `56,000`) with automatic micro-pauses so you never bust Google's 64K/65K TPM barrier.
 - **Shortened Prompt Package:** [prompts/how-to-play-compact.md](prompts/how-to-play-compact.md) (`"compact_instructions": true`) + [personality.compact.md](personality.compact.md) + `context_tokens: 5500` in [character.gemini-live.json](character.gemini-live.json) keep average calls ~4–5K tokens so your character plays smoothly at ~4–6s/turn.
+- **Google Free-Tier Terms Note:** On Google AI Studio's unpaid tier, prompts and outputs may be retained and used by Google to improve models (avoid putting private personal info in `personality.md`), and users in the EEA, UK, or Switzerland must link a billing account to use Paid Services per [Google's Gemini API Terms](https://ai.google.dev/gemini-api/terms).
 
 ---
 
