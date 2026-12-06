@@ -115,7 +115,7 @@ class MudClient:
                     raise ConnectionError("Handshake header too large")
             head, _, extra = bytes(resp).partition(b"\r\n\r\n")
             status_line = head.decode("latin-1").split("\r\n", 1)[0]
-            if " 101 " not in status_line:
+            if not re.match(r"^HTTP/1\.[01]\s+101\b", status_line):
                 sock.close()
                 raise PermissionError(f"Gateway rejected connection: {status_line}")
             self.sock = sock
@@ -209,12 +209,14 @@ class MudClient:
                 return text
 
             wait = min(0.25, max(0.02, deadline - now))
-            ready, _, _ = select.select([self.sock], [], [], wait)
-            if not ready:
-                if raw_out and (time.monotonic() - last_data) >= quiet:
-                    if rx is None or rx.search(text):
-                        return text
-                continue
+            has_ssl_pending = isinstance(self.sock, ssl.SSLSocket) and self.sock.pending() > 0
+            if not has_ssl_pending:
+                ready, _, _ = select.select([self.sock], [], [], wait)
+                if not ready:
+                    if raw_out and (time.monotonic() - last_data) >= quiet:
+                        if rx is None or rx.search(text):
+                            return text
+                    continue
             chunk = self.sock.recv(4096)
             if not chunk:
                 if raw_out:
