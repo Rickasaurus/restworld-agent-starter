@@ -34,6 +34,9 @@ def main() -> None:
 
     with MudClient(url, invite_token=token) as mud:
         output = login_or_create(mud, name="CustomBot", state_dir=state_dir, char_class="Fighter")
+        # Enable Restworld's native Agent Markup mode ([item], [npc], * on unexplored exits)
+        mud.send("markup")
+        mud.receive(quiet=0.4, timeout=5)
         print(output)
         for turn in range(1, 6):
             cmd = decide_next_command(output, turn)

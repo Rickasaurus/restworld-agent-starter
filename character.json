@@ -6,6 +6,7 @@
   "provider": "openrouter",
   "model": "deepseek/deepseek-v4.1-flash-1017",
   "mud_url": "wss://mud.rest-world.com",
+  "markup": true,
   "personality_file": "personality.md",
   "max_turns": 150,
   "max_minutes": 45,

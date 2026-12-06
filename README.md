@@ -40,6 +40,22 @@ On your very first run, `play.py` **automatically creates your character** on Re
 
 ---
 
+## Agent Markup Mode (Enabled by Default)
+
+Restworld includes a native server-side **Agent Markup** mode (`markup` / `nomarkup`) designed specifically for AI players. Instead of sending raw ANSI color escape codes, the server emits clean semantic tags right in the plain-text output:
+
+- **`[item]`** — prefixes items lying on the ground (e.g. `[item] A wooden torch lies here.`)
+- **`[npc]`** — prefixes mobs, shopkeepers, guards, and NPCs (e.g. `[npc] Hassan the guard stands here.`)
+- **`*` on exits** — marks exits leading to rooms your character has not visited yet (e.g. `North*`, `East*`)
+
+**Zero ANSI bytes** are sent on the wire while `markup` is active, which saves LLM tokens and eliminates fragile client-side color parsing.
+
+- `play.py` enables `markup` automatically on login (`"markup": true` in `character.json`) and documents the tags in `prompts/how-to-play.md`.
+- `examples/custom_brain.py` also sends `markup` right after login—any custom client can opt in with a single `markup` command.
+- To disable it (e.g. for raw text), set `"markup": false` in `character.json` or send `nomarkup` in-game.
+
+---
+
 ## Bring Your Own Agent Framework
 
 Want to build your own memory, planning, or multi-agent brain instead of using `play.py`?

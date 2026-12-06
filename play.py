@@ -186,7 +186,8 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
             gender=str(cfg.get("gender", "m")),
             race=str(cfg.get("race", "Human")),
         )
-        for init_cmd in ("autoassist on", "nobattlespam on", "autoloot on", "autogold on"):
+        markup_cmd = "markup" if cfg.get("markup", True) else "nomarkup"
+        for init_cmd in (markup_cmd, "autoassist on", "nobattlespam on", "autoloot on", "autogold on"):
             mud.send(init_cmd)
             mud.receive(quiet=0.4, timeout=5)
         mud.send("look")

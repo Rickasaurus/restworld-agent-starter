@@ -62,7 +62,11 @@ class StarterTests(unittest.TestCase):
     def test_default_character_json_is_valid(self) -> None:
         cfg = json.loads((ROOT / "character.json").read_text(encoding="utf-8"))
         self.assertTrue(cfg["name"])
+        self.assertTrue(cfg.get("markup", False))
         self.assertTrue((ROOT / cfg["personality_file"]).is_file())
+        how_to_play = (ROOT / "prompts" / "how-to-play.md").read_text(encoding="utf-8")
+        self.assertIn("[item]", how_to_play)
+        self.assertIn("[npc]", how_to_play)
 
 
 if __name__ == "__main__":
