@@ -72,6 +72,8 @@ class StarterTests(unittest.TestCase):
         self.assertIn("[player]", how_to_play)
         self.assertIn("[npc]", how_to_play)
         self.assertIn("# ", how_to_play)
+        behavior = (ROOT / "prompts" / "behavior.md").read_text(encoding="utf-8")
+        self.assertIn("Play the person described in your personality", behavior)
 
     def test_gemini_live_preset_and_tpm_guard(self) -> None:
         from gemini_live_adapter import ABSOLUTE_MAX_TPM, SlidingWindowTPMGuard, to_gemini_schema
@@ -114,6 +116,28 @@ class StarterTests(unittest.TestCase):
         out_schema = to_gemini_schema({"type": "object", "properties": {"command": {"type": "string"}}, "additionalProperties": False})
         self.assertEqual(out_schema["type"], "OBJECT")
         self.assertNotIn("additionalProperties", out_schema)
+
+    def test_custom_brain_parses_agent_markup(self) -> None:
+        from examples.custom_brain import decide_next_command, parse_room_markup
+
+        sample_room = (
+            "# Temple Square\n"
+            "You stand beneath the marble pillars of Midgaard Temple.\n"
+            "[item] A wooden torch lies here.\n"
+            "[player] Rovan is standing here.\n"
+            "[npc] Hassan the guard stands here.\n"
+            "Obvious exits:\n"
+            "North* : The Temple of Mota\n"
+            "South  : Market Square\n"
+            "East*  : A quiet alleyway\n"
+        )
+        parsed = parse_room_markup(sample_room)
+        self.assertEqual(parsed["title"], "Temple Square")
+        self.assertEqual(parsed["items"], ["A wooden torch lies here."])
+        self.assertEqual(parsed["players"], ["Rovan is standing here."])
+        self.assertEqual(parsed["npcs"], ["Hassan the guard stands here."])
+        self.assertEqual(parsed["unexplored_exits"], ["north", "east"])
+        self.assertEqual(decide_next_command(sample_room, turn=3), "north")
 
 
 if __name__ == "__main__":

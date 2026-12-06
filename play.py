@@ -172,6 +172,8 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     personality_path = (cfg_path.parent / str(cfg.get("personality_file", "personality.md"))).resolve()
     instructions_file = "how-to-play-compact.md" if cfg.get("compact_instructions", False) else "how-to-play.md"
     how_to_play = (ROOT / "prompts" / instructions_file).read_text(encoding="utf-8")
+    behavior_path = ROOT / "prompts" / "behavior.md"
+    behavior = behavior_path.read_text(encoding="utf-8") if behavior_path.is_file() else ""
     personality = personality_path.read_text(encoding="utf-8")
     max_tpm = int(cfg["max_tpm"]) if cfg.get("max_tpm") else None
 
@@ -182,7 +184,8 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     log_path = state_dir / f"{name.casefold()}-{stamp}.jsonl"
 
     api_url, api_key = resolve_endpoint(cfg)
-    system_prompt = f"{personality.strip()}\n\n{how_to_play.strip()}\n\n{NOTEBOOK_INSTRUCTIONS}\n\n{JSON_CONTRACT}"
+    prompt_parts = [personality.strip(), behavior.strip(), how_to_play.strip(), NOTEBOOK_INSTRUCTIONS, JSON_CONTRACT]
+    system_prompt = "\n\n".join(part for part in prompt_parts if part)
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
 
     def log_event(event: str, **fields: Any) -> None:
