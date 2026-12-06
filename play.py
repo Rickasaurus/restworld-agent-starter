@@ -19,6 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from gemini_live_adapter import complete_gemini_live, is_gemini_live_url
 from mud_client import MudClient, PROMPT_RE, login_or_create, sanitize_command
 from notebook import NOTEBOOK_INSTRUCTIONS, Notebook
 
@@ -28,6 +29,7 @@ FATAL_HTTP_CODES = {400, 401, 402, 403, 404, 422}
 PROVIDER_URLS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "google": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "gemini-live": "gemini-live://gemini-4-live",
     "openai": "https://api.openai.com/v1/chat/completions",
     "ollama": "http://127.0.0.1:11434/v1/chat/completions",
 }
@@ -35,6 +37,7 @@ PROVIDER_URLS = {
 PROVIDER_ENV_KEYS = {
     "openrouter": "OPENROUTER_API_KEY",
     "google": "GEMINI_API_KEY",
+    "gemini-live": "GEMINI_API_KEY",
     "openai": "OPENAI_API_KEY",
     "ollama": "",
 }
@@ -77,7 +80,23 @@ def call_llm(
     messages: list[dict[str, str]],
     temperature: float = 0.3,
     max_tokens: int = 512,
+    max_tpm: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if is_gemini_live_url(url):
+        data = complete_gemini_live(
+            {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+            api_key=api_key,
+            timeout=90.0,
+            max_tpm=max_tpm,
+        )
+        content = data["choices"][0]["message"]["content"]
+        return str(content), data.get("usage") or {}
+
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -151,8 +170,10 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     context_chars = int(cfg.get("context_tokens", 12000)) * 4
 
     personality_path = (cfg_path.parent / str(cfg.get("personality_file", "personality.md"))).resolve()
-    how_to_play = (ROOT / "prompts" / "how-to-play.md").read_text(encoding="utf-8")
+    instructions_file = "how-to-play-compact.md" if cfg.get("compact_instructions", False) else "how-to-play.md"
+    how_to_play = (ROOT / "prompts" / instructions_file).read_text(encoding="utf-8")
     personality = personality_path.read_text(encoding="utf-8")
+    max_tpm = int(cfg["max_tpm"]) if cfg.get("max_tpm") else None
 
     state_dir = ROOT / "state" / name.casefold()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -175,6 +196,7 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
 
     deadline = time.monotonic() + max_minutes * 60
     consecutive_429 = 0
+    total_429 = 0
     consecutive_err = 0
 
     with MudClient(mud_url, invite_token=invite_token) as mud:
@@ -209,6 +231,7 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
                     model=model,
                     messages=messages,
                     temperature=float(cfg.get("temperature", 0.3)),
+                    max_tpm=max_tpm,
                 )
                 consecutive_429 = 0
                 consecutive_err = 0
@@ -217,13 +240,18 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
                 if exc.code in FATAL_HTTP_CODES:
                     print(f"Fatal API error HTTP {exc.code}; stopping cleanly.", flush=True)
                     break
-                if exc.code == 429:
+                if exc.code in (429, 503, 529):
                     consecutive_429 += 1
-                    if consecutive_429 >= 4:
-                        print("Stopping cleanly after 4 consecutive HTTP 429 rate limits.", flush=True)
+                    total_429 += 1
+                    if consecutive_429 >= 3 or total_429 >= 10:
+                        print(
+                            f"Stopping cleanly after {consecutive_429} consecutive / "
+                            f"{total_429} total HTTP {exc.code} rate-limit or overload responses.",
+                            flush=True,
+                        )
                         break
                     wait_s = min(120.0, 15.0 * (2 ** (consecutive_429 - 1)))
-                    print(f"HTTP 429 ({consecutive_429}/4); backing off {wait_s:.0f}s...", flush=True)
+                    print(f"HTTP {exc.code} ({consecutive_429}/3, total {total_429}/10); backing off {wait_s:.0f}s...", flush=True)
                     time.sleep(wait_s)
                     continue
                 consecutive_err += 1

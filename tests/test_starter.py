@@ -46,6 +46,9 @@ class StarterTests(unittest.TestCase):
             url, key = play.resolve_endpoint({"provider": "google", "model": "gemma-4-31b-it"})
             self.assertIn("generativelanguage.googleapis.com", url)
             self.assertEqual(key, "g-key")
+            url_live, key_live = play.resolve_endpoint({"provider": "gemini-live", "model": "gemini-4-live"})
+            self.assertTrue(url_live.startswith("gemini-live://"))
+            self.assertEqual(key_live, "g-key")
         url_o, key_o = play.resolve_endpoint({"provider": "ollama", "model": "llama3"})
         self.assertIn("11434", url_o)
         self.assertEqual(key_o, "")
@@ -67,6 +70,46 @@ class StarterTests(unittest.TestCase):
         how_to_play = (ROOT / "prompts" / "how-to-play.md").read_text(encoding="utf-8")
         self.assertIn("[item]", how_to_play)
         self.assertIn("[npc]", how_to_play)
+
+    def test_gemini_live_preset_and_tpm_guard(self) -> None:
+        from gemini_live_adapter import ABSOLUTE_MAX_TPM, SlidingWindowTPMGuard, to_gemini_schema
+
+        cfg = json.loads((ROOT / "character.gemini-live.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["provider"], "gemini-live")
+        self.assertEqual(cfg["model"], "gemini-4-live")
+        self.assertTrue(cfg.get("compact_instructions"))
+        self.assertTrue((ROOT / cfg["personality_file"]).is_file())
+        compact = (ROOT / "prompts" / "how-to-play-compact.md").read_text(encoding="utf-8")
+        self.assertIn("[item]", compact)
+        self.assertIn("[npc]", compact)
+
+        # Verify TPM guard enforces < 64K ceiling and blocks when window fills.
+        slept: list[float] = []
+        now = [1000.0]
+
+        def fake_sleep(s: float) -> None:
+            slept.append(s)
+            now[0] += s
+
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = SlidingWindowTPMGuard(
+                Path(tmp) / "tpm.json",
+                max_tpm=999_999,
+                window_seconds=65.0,
+                clock=lambda: now[0],
+                sleeper=fake_sleep,
+            )
+            self.assertEqual(guard.max_tpm, ABSOLUTE_MAX_TPM)
+            self.assertLess(guard.max_tpm, 64_000)
+            guard.acquire(25_000)
+            guard.acquire(25_000)
+            _, waited = guard.acquire(10_000)
+            self.assertGreaterEqual(waited, 65.0)
+            self.assertTrue(len(slept) >= 1)
+
+        out_schema = to_gemini_schema({"type": "object", "properties": {"command": {"type": "string"}}, "additionalProperties": False})
+        self.assertEqual(out_schema["type"], "OBJECT")
+        self.assertNotIn("additionalProperties", out_schema)
 
 
 if __name__ == "__main__":
