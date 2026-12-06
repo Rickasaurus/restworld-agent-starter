@@ -179,7 +179,7 @@ class MudClient:
             if opcode == 0x9 and self.sock is not None:
                 self.sock.sendall(_encode_client_ws_frame(payload, opcode=0xA))
                 continue
-            if opcode in (0x1, 0x2):
+            if opcode in (0x0, 0x1, 0x2):
                 out.extend(payload)
         return bytes(out)
 

@@ -138,6 +138,13 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     model = str(cfg["model"])
     mud_url = os.environ.get("RESTWORLD_MUD_URL") or str(cfg.get("mud_url") or "wss://mud.rest-world.com")
     invite_token = os.environ.get("RESTWORLD_INVITE_TOKEN", "").strip()
+    if mud_url.lower().startswith(("ws://", "wss://")) and not invite_token:
+        print(
+            "Missing RESTWORLD_INVITE_TOKEN in .env (or environment).\n"
+            "Copy .env.example to .env and paste the invite token from the Restworld host.",
+            file=sys.stderr,
+        )
+        return 1
     max_turns = max_turns_override or int(cfg.get("max_turns", 150))
     max_minutes = int(cfg.get("max_minutes", 45))
     min_turn_seconds = max(1.0, float(cfg.get("min_turn_seconds", 3.0)))
