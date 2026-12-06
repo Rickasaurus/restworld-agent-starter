@@ -170,9 +170,11 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     context_chars = int(cfg.get("context_tokens", 12000)) * 4
 
     personality_path = (cfg_path.parent / str(cfg.get("personality_file", "personality.md"))).resolve()
-    instructions_file = "how-to-play-compact.md" if cfg.get("compact_instructions", False) else "how-to-play.md"
+    compact = bool(cfg.get("compact_instructions", False))
+    instructions_file = "how-to-play-compact.md" if compact else "how-to-play.md"
+    behavior_file = "behavior.compact.md" if compact else "behavior.md"
     how_to_play = (ROOT / "prompts" / instructions_file).read_text(encoding="utf-8")
-    behavior_path = ROOT / "prompts" / "behavior.md"
+    behavior_path = ROOT / "prompts" / behavior_file
     behavior = behavior_path.read_text(encoding="utf-8") if behavior_path.is_file() else ""
     personality = personality_path.read_text(encoding="utf-8")
     max_tpm = int(cfg["max_tpm"]) if cfg.get("max_tpm") else None

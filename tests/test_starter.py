@@ -74,6 +74,9 @@ class StarterTests(unittest.TestCase):
         self.assertIn("# ", how_to_play)
         behavior = (ROOT / "prompts" / "behavior.md").read_text(encoding="utf-8")
         self.assertIn("Play the person described in your personality", behavior)
+        self.assertTrue((ROOT / "prompts" / "behavior.compact.md").is_file())
+        self.assertTrue((ROOT / "pi" / "turn.mjs").is_file())
+        self.assertTrue((ROOT / "pi" / "package.json").is_file())
 
     def test_gemini_live_preset_and_tpm_guard(self) -> None:
         from gemini_live_adapter import ABSOLUTE_MAX_TPM, SlidingWindowTPMGuard, to_gemini_schema

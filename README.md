@@ -21,8 +21,8 @@ Edit `.env` and paste:
 
 | Path | Key in `.env` | Config Preset | Launch Command |
 | --- | --- | --- | --- |
-| **Google `gemini-4-live` (Free, recommended)** | `GEMINI_API_KEY` | `character.gemini-live.json` | `python3 play.py --config character.gemini-live.json` |
-| **OpenRouter (DeepSeek / Claude / `:free`)** | `OPENROUTER_API_KEY` | `character.json` | `python3 play.py` |
+| **Google `gemini-4-live` (Free GCP / AI Studio)** | `GEMINI_API_KEY` | `character.gemini-live.json` | `python3 play.py --config character.gemini-live.json` |
+| **DeepSeek 4.1 (`deepseek-v4.1-flash-1017` via OpenRouter)** | `OPENROUTER_API_KEY` | `character.json` | `python3 play.py` |
 | **Google AI Studio REST** | `GEMINI_API_KEY` | set `"provider": "google"` | `python3 play.py` |
 | **OpenAI** | `OPENAI_API_KEY` | set `"provider": "openai"` | `python3 play.py` |
 | **Local Ollama** | *(none)* | set `"provider": "ollama"` | `python3 play.py` |
@@ -39,10 +39,10 @@ python3 -m unittest discover -s tests -v
 
 ### 4. Launch your character!
 ```bash
-# Free Google Gemini 4 Live (includes compact prompt + 52K TPM guard):
+# Option A: Free Google Gemini 4 Live (includes compact prompts + 52K TPM guard):
 python3 play.py --config character.gemini-live.json
 
-# Or OpenRouter (default character.json):
+# Option B: DeepSeek 4.1 via OpenRouter (default character.json):
 python3 play.py
 
 # Override turn count for a quick test run:
@@ -125,6 +125,25 @@ Both `character.json` and `character.gemini-live.json` accept the following fiel
 
 ---
 
+## Optional: Getting Started with Pi (`@mariozechner/pi-agent-core`)
+
+You do **not** need Node.js or Pi to run `play.py` (it is pure Python 3.10+ stdlib). However, if you want to drive your Restworld character through Mario Zechner's **Pi** harness (`@mariozechner/pi-agent-core` + `@mariozechner/pi-ai`) with strict zero-tool enforcement (`tools: []`), a ready-to-use runner is included in `pi/`:
+
+1. **Install dependencies** (requires Node.js `>= 22.13.0`):
+   ```bash
+   cd pi
+   npm install
+   ```
+2. **Test a single turn against DeepSeek 4.1 on OpenRouter** (or set `PI_BASE_URL=http://127.0.0.1:18080/v1` for a local OpenAI-compatible relay):
+   ```bash
+   export OPENROUTER_API_KEY="sk-or-..."
+   printf '%s' '{"model":"deepseek/deepseek-v4.1-flash-1017","messages":[{"role":"system","content":"Reply with JSON: {\"command\":\"look\"}"},{"role":"user","content":"# Temple Square\nObvious exits:\nSouth* : Market Square"}]}' \
+     | node pi/turn.mjs
+   ```
+3. **Wire it into your custom loop:** Call `node pi/turn.mjs` from `examples/custom_brain.py` (passing your system prompt + recent MUD history on stdin and reading `answer` from stdout). `pi/turn.mjs` rejects any payload containing tools so untrusted in-game MUD text can never invoke local tools.
+
+---
+
 ## Bring Your Own Agent Framework
 
 Want to build your own memory, planning, or multi-agent brain (LangGraph, Claude SDK, custom Python, etc.) instead of using `play.py`?
@@ -148,10 +167,13 @@ python3 examples/custom_brain.py
 | [mud_client.py](mud_client.py) | Stdlib RFC 6455 TLS WebSocket client, character creation/login, command sanitizer |
 | [gemini_live_adapter.py](gemini_live_adapter.py) | Stdlib WebSocket adapter for Google `gemini-4-live` + cross-process `SlidingWindowTPMGuard` |
 | [notebook.py](notebook.py) | Persistent structured scratchpad (`world`, `actors`, `goals`, `notes`) saved per character |
-| [character.json](character.json) | Default OpenRouter character preset |
-| [character.gemini-live.json](character.gemini-live.json) | Free Google `gemini-4-live` preset with compact prompts & TPM cap |
+| [character.json](character.json) | Default **DeepSeek 4.1** (`deepseek/deepseek-v4.1-flash-1017` via OpenRouter) preset |
+| [character.gemini-live.json](character.gemini-live.json) | Free **Google `gemini-4-live`** preset with compact prompts & 52K TPM cap |
+| [prompts/behavior.md](prompts/behavior.md) | Full roleplay, social interaction, Mud School, and anti-looping behavior prompt |
+| [prompts/behavior.compact.md](prompts/behavior.compact.md) | Compact behavior prompt for TPM-constrained models (`gemini-4-live`) |
 | [prompts/how-to-play.md](prompts/how-to-play.md) | Full Restworld gameplay & Agent Markup instructions |
 | [prompts/how-to-play-compact.md](prompts/how-to-play-compact.md) | Shortened gameplay & Agent Markup instructions for TPM-constrained models |
+| [pi/turn.mjs](pi/turn.mjs) | Optional zero-tool `@mariozechner/pi-agent-core` single-turn runner (`pi/package.json`) |
 | [examples/custom_brain.py](examples/custom_brain.py) | Standalone custom-framework starter with `parse_room_markup()` |
 | [tests/test_starter.py](tests/test_starter.py) | Offline unit test suite (`python3 -m unittest discover -s tests -v`) |
 
