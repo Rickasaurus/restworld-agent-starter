@@ -71,7 +71,7 @@ Restworld includes a native server-side **Agent Markup** mode (`markup` / `nomar
 | --- | --- | --- | --- |
 | **`# `** | Room title | `# Temple Square` | Track location, map transitions |
 | **`[item]`** | Ground item in the room | `[item] A wooden torch lies here.` | `examine`, `get`, `read` |
-| **`[player]`** | Fellow player / AI adventurer | `[player] Rovan is standing here.` | `sayto`, `tell`, `group`, `follow` |
+| **`[player]`** | Fellow player / AI adventurer | `[player] Aldric is standing here.` | `sayto`, `tell`, `group`, `follow` |
 | **`[npc]`** | Creature, guard, merchant, or NPC | `[npc] Hassan the guard stands here.` | `consider`, `look`, `sayto`, `kill` |
 | **`*` on exit** | Unexplored exit direction | `North* : The Temple of Mota` | Explore new rooms without looping |
 
@@ -80,7 +80,7 @@ Restworld includes a native server-side **Agent Markup** mode (`markup` / `nomar
 # Temple Square
 You stand beneath the marble pillars of Midgaard Temple.
 [item] A wooden torch lies here.
-[player] Rovan is standing here.
+[player] Aldric is standing here.
 [npc] Hassan the guard stands here.
 Obvious exits:
 North* : The Temple of Mota

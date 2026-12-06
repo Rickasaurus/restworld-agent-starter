@@ -57,10 +57,10 @@ class StarterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "nb.json"
             nb = Notebook(p)
-            nb.update({"world": "Temple Square", "actors": "Rovan - Fighter"})
+            nb.update({"world": "Temple Square", "actors": "Aldric - Fighter"})
             nb2 = Notebook(p)
             self.assertIn("Temple Square", nb2.render())
-            self.assertIn("Rovan", nb2.render())
+            self.assertIn("Aldric", nb2.render())
 
     def test_default_character_json_is_valid(self) -> None:
         cfg = json.loads((ROOT / "character.json").read_text(encoding="utf-8"))
@@ -127,7 +127,7 @@ class StarterTests(unittest.TestCase):
             "# Temple Square\n"
             "You stand beneath the marble pillars of Midgaard Temple.\n"
             "[item] A wooden torch lies here.\n"
-            "[player] Rovan is standing here.\n"
+            "[player] Aldric is standing here.\n"
             "[npc] Hassan the guard stands here.\n"
             "Obvious exits:\n"
             "North* : The Temple of Mota\n"
@@ -137,7 +137,7 @@ class StarterTests(unittest.TestCase):
         parsed = parse_room_markup(sample_room)
         self.assertEqual(parsed["title"], "Temple Square")
         self.assertEqual(parsed["items"], ["A wooden torch lies here."])
-        self.assertEqual(parsed["players"], ["Rovan is standing here."])
+        self.assertEqual(parsed["players"], ["Aldric is standing here."])
         self.assertEqual(parsed["npcs"], ["Hassan the guard stands here."])
         self.assertEqual(parsed["unexplored_exits"], ["north", "east"])
         self.assertEqual(decide_next_command(sample_room, turn=3), "north")
