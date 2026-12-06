@@ -6,7 +6,9 @@ be online in the same world at the same time.
 
 ## Reading Room Output (Agent Markup)
 Restworld runs in **Agent Markup** mode, which tags interactive elements in plain text:
+- **`# `** — prefixes room titles (e.g. `# Temple Square`).
 - **`[item]`** — an item on the ground you can `get` or `examine`.
+- **`[player]`** — a fellow player/adventurer in the room you can `sayto`, `tell`, `group`, or `follow`.
 - **`[npc]`** — a creature, merchant, guard, or NPC present in the room.
 - **`*` on an exit** (e.g. `North*`, `East*`) — an exit leading to a room you have not explored yet.
 

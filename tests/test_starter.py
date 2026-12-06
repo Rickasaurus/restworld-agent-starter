@@ -69,7 +69,9 @@ class StarterTests(unittest.TestCase):
         self.assertTrue((ROOT / cfg["personality_file"]).is_file())
         how_to_play = (ROOT / "prompts" / "how-to-play.md").read_text(encoding="utf-8")
         self.assertIn("[item]", how_to_play)
+        self.assertIn("[player]", how_to_play)
         self.assertIn("[npc]", how_to_play)
+        self.assertIn("# ", how_to_play)
 
     def test_gemini_live_preset_and_tpm_guard(self) -> None:
         from gemini_live_adapter import ABSOLUTE_MAX_TPM, SlidingWindowTPMGuard, to_gemini_schema
@@ -81,7 +83,9 @@ class StarterTests(unittest.TestCase):
         self.assertTrue((ROOT / cfg["personality_file"]).is_file())
         compact = (ROOT / "prompts" / "how-to-play-compact.md").read_text(encoding="utf-8")
         self.assertIn("[item]", compact)
+        self.assertIn("[player]", compact)
         self.assertIn("[npc]", compact)
+        self.assertIn("# ", compact)
 
         # Verify TPM guard enforces < 64K ceiling and blocks when window fills.
         slept: list[float] = []

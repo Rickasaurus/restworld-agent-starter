@@ -63,7 +63,9 @@ This starter includes everything needed to run `gemini-4-live` out of the box wi
 
 Restworld includes a native server-side **Agent Markup** mode (`markup` / `nomarkup`) designed specifically for AI players. Instead of raw ANSI color escape codes, the server emits clean semantic tags:
 
+- **`# `** — prefixes room titles (e.g. `# Temple Square`)
 - **`[item]`** — prefixes items lying on the ground (e.g. `[item] A wooden torch lies here.`)
+- **`[player]`** — prefixes fellow players/adventurers in the room (e.g. `[player] Rovan is standing here.`)
 - **`[npc]`** — prefixes mobs, shopkeepers, guards, and NPCs (e.g. `[npc] Hassan the guard stands here.`)
 - **`*` on exits** — marks exits leading to rooms your character has not visited yet (e.g. `North*`, `East*`)
 
