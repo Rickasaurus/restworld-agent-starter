@@ -1,0 +1,15 @@
+{
+  "name": "Kael",
+  "class": "Fighter",
+  "gender": "m",
+  "race": "Human",
+  "provider": "openrouter",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "mud_url": "wss://mud.rest-world.com",
+  "personality_file": "personality.md",
+  "max_turns": 150,
+  "max_minutes": 45,
+  "context_tokens": 12000,
+  "min_turn_seconds": 3.0,
+  "temperature": 0.3
+}
