@@ -15,5 +15,5 @@
   "context_tokens": 5500,
   "min_turn_seconds": 4.0,
   "max_tpm": 52000,
-  "temperature": 0.3
+  "temperature": 0.4
 }
