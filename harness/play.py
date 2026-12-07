@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Restworld Agent Starter — run your own autonomous character in Midgaard.
 
-Pure Python 3.10+ stdlib. Supports OpenRouter, Google AI Studio, OpenAI, and Ollama.
+Pure Python 3.10+ stdlib. Supports OpenRouter (DeepSeek 4.1, etc.), Google
+Gemini 4 Live (WebSocket + 52K TPM guard), Google AI Studio REST, OpenAI,
+and local Ollama.
 """
 
 from __future__ import annotations
@@ -19,11 +21,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+HARNESS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = HARNESS_DIR.parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
 from gemini_live_adapter import complete_gemini_live, is_gemini_live_url
 from mud_client import MudClient, PROMPT_RE, login_or_create, sanitize_command
-from notebook import NOTEBOOK_INSTRUCTIONS, Notebook
+from notebook import NOTEBOOK_INSTRUCTIONS, Notebook, RollingMemory, compact_history
 
-ROOT = Path(__file__).resolve().parent
 FATAL_HTTP_CODES = {400, 401, 402, 403, 404, 422}
 
 PROVIDER_URLS = {
@@ -81,6 +87,7 @@ def call_llm(
     temperature: float = 0.3,
     max_tokens: int = 512,
     max_tpm: int | None = None,
+    json_mode: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     if is_gemini_live_url(url):
         data = complete_gemini_live(
@@ -110,8 +117,9 @@ def call_llm(
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "response_format": {"type": "json_object"},
     }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     with urlopen(req, timeout=90) as resp:
         data = json.load(resp)
@@ -133,34 +141,28 @@ def parse_decision(raw: str) -> dict[str, Any]:
     return {"command": cmd or "look", "notebook": obj.get("notebook")}
 
 
-def trim_history(messages: list[dict[str, str]], max_chars: int) -> list[dict[str, str]]:
-    """Keep system prompt + most recent turns within a bounded character budget."""
-    if len(messages) <= 2:
-        return messages
-    head = messages[:1]
-    tail: list[dict[str, str]] = []
-    used = len(head[0]["content"])
-    for msg in reversed(messages[1:]):
-        size = len(msg["content"])
-        if tail and used + size > max_chars:
-            break
-        tail.append(msg)
-        used += size
-    tail.reverse()
-    return head + tail
+def build_system_message(base_prompt: str, notebook: Notebook, memory: RollingMemory) -> str:
+    """Pin live Notebook and compacted RollingMemory into the system message every turn."""
+    sections = [base_prompt.strip(), notebook.render().strip()]
+    mem_text = memory.render().strip()
+    if mem_text:
+        sections.append(mem_text)
+    return "\n\n".join(s for s in sections if s)
 
 
 def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
-    load_dotenv(ROOT / ".env")
+    load_dotenv(REPO_ROOT / ".env")
+    load_dotenv(HARNESS_DIR / ".env")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     name = str(cfg["name"])
     model = str(cfg["model"])
+    provider = str(cfg.get("provider") or "openrouter").lower()
     mud_url = os.environ.get("RESTWORLD_MUD_URL") or str(cfg.get("mud_url") or "wss://mud.rest-world.com")
     invite_token = os.environ.get("RESTWORLD_INVITE_TOKEN", "").strip()
     if mud_url.lower().startswith(("ws://", "wss://")) and not invite_token:
         print(
             "Missing RESTWORLD_INVITE_TOKEN in .env (or environment).\n"
-            "Copy .env.example to .env and paste the invite token from the Restworld host.",
+            "Copy .env.example to .env at the repo root and paste your invite token.",
             file=sys.stderr,
         )
         return 1
@@ -168,36 +170,51 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     max_minutes = int(cfg.get("max_minutes", 45))
     min_turn_seconds = max(1.0, float(cfg.get("min_turn_seconds", 3.0)))
     context_chars = int(cfg.get("context_tokens", 12000)) * 4
+    default_compaction = "extractive" if provider == "gemini-live" else "llm"
+    compaction_mode = str(cfg.get("compaction") or default_compaction).lower()
 
     personality_path = (cfg_path.parent / str(cfg.get("personality_file", "personality.md"))).resolve()
     compact = bool(cfg.get("compact_instructions", False))
     instructions_file = "how-to-play-compact.md" if compact else "how-to-play.md"
     behavior_file = "behavior.compact.md" if compact else "behavior.md"
-    how_to_play = (ROOT / "prompts" / instructions_file).read_text(encoding="utf-8")
-    behavior_path = ROOT / "prompts" / behavior_file
+    how_to_play = (HARNESS_DIR / "prompts" / instructions_file).read_text(encoding="utf-8")
+    behavior_path = HARNESS_DIR / "prompts" / behavior_file
     behavior = behavior_path.read_text(encoding="utf-8") if behavior_path.is_file() else ""
     personality = personality_path.read_text(encoding="utf-8")
     max_tpm = int(cfg["max_tpm"]) if cfg.get("max_tpm") else None
 
-    state_dir = ROOT / "state" / name.casefold()
+    state_dir = REPO_ROOT / "state" / name.casefold()
     state_dir.mkdir(parents=True, exist_ok=True)
     notebook = Notebook(state_dir / "notebook.json")
+    memory = RollingMemory(state_dir / "memory.json")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     log_path = state_dir / f"{name.casefold()}-{stamp}.jsonl"
 
     api_url, api_key = resolve_endpoint(cfg)
     prompt_parts = [personality.strip(), behavior.strip(), how_to_play.strip(), NOTEBOOK_INSTRUCTIONS, JSON_CONTRACT]
-    system_prompt = "\n\n".join(part for part in prompt_parts if part)
-    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    base_system_prompt = "\n\n".join(part for part in prompt_parts if part)
 
     def log_event(event: str, **fields: Any) -> None:
         entry = {"time": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
 
-    print(f"Connecting {name} ({model}) to {mud_url} ...", flush=True)
+    def summarize_evicted(summary_messages: list[dict[str, str]]) -> str:
+        text, _ = call_llm(
+            url=api_url,
+            api_key=api_key,
+            model=model,
+            messages=summary_messages,
+            temperature=0.2,
+            max_tokens=320,
+            max_tpm=max_tpm,
+            json_mode=False,
+        )
+        return text
+
+    print(f"Connecting {name} ({model}, compaction={compaction_mode}) to {mud_url} ...", flush=True)
     print(f"Transcript: {log_path}", flush=True)
-    log_event("session", character=name, model=model, mud_url=mud_url)
+    log_event("session", character=name, model=model, mud_url=mud_url, compaction=compaction_mode)
 
     deadline = time.monotonic() + max_minutes * 60
     consecutive_429 = 0
@@ -221,14 +238,28 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
         latest_output = mud.receive(quiet=0.5, timeout=10) or welcome
         print(latest_output.strip(), flush=True)
 
-        messages.append({"role": "user", "content": f"{notebook.render()}\n=== Game Output ===\n{latest_output}"})
+        history: list[dict[str, str]] = [{"role": "user", "content": latest_output}]
 
         for turn in range(1, max_turns + 1):
             if time.monotonic() >= deadline:
                 print(f"Reached max_minutes ({max_minutes}m). Stopping cleanly.", flush=True)
                 break
             turn_start = time.monotonic()
-            messages = trim_history(messages, context_chars)
+
+            sys_text = build_system_message(base_system_prompt, notebook, memory)
+            history_budget = max(2400, context_chars - len(sys_text))
+            history, did_compact = compact_history(
+                history,
+                max_chars=history_budget,
+                memory=memory,
+                mode=compaction_mode,
+                summarizer=summarize_evicted if compaction_mode == "llm" else None,
+            )
+            if did_compact:
+                log_event("compaction", turn=turn, mode=compaction_mode, summary_chars=len(memory.summary))
+                sys_text = build_system_message(base_system_prompt, notebook, memory)
+
+            messages = [{"role": "system", "content": sys_text}, *history]
             try:
                 raw_reply, usage = call_llm(
                     url=api_url,
@@ -284,8 +315,8 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
             log_event("game_output", turn=turn, text=out)
             print(out.strip(), flush=True)
 
-            messages.append({"role": "assistant", "content": json.dumps({"command": cmd})})
-            messages.append({"role": "user", "content": out})
+            history.append({"role": "assistant", "content": json.dumps({"command": cmd})})
+            history.append({"role": "user", "content": out})
 
             elapsed = time.monotonic() - turn_start
             if elapsed < min_turn_seconds:
@@ -306,7 +337,12 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "character.json", help="Path to character.json")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=HARNESS_DIR / "openrouter" / "character.json",
+        help="Path to character.json (default: harness/openrouter/character.json)",
+    )
     parser.add_argument("--turns", type=int, help="Override max_turns from character.json")
     args = parser.parse_args()
     return run(args.config, max_turns_override=args.turns)

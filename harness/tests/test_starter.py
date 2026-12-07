@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
 
 import mud_client
 import play
-from notebook import Notebook
+from notebook import Notebook, RollingMemory, compact_history
 
 
 class StarterTests(unittest.TestCase):
@@ -62,11 +62,17 @@ class StarterTests(unittest.TestCase):
             self.assertIn("Temple Square", nb2.render())
             self.assertIn("Aldric", nb2.render())
 
-    def test_default_character_json_is_valid(self) -> None:
-        cfg = json.loads((ROOT / "character.json").read_text(encoding="utf-8"))
+    def test_openrouter_preset_and_prompts_are_valid(self) -> None:
+        cfg_path = ROOT / "openrouter" / "character.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertTrue(cfg["name"])
+        self.assertEqual(cfg["provider"], "openrouter")
+        self.assertEqual(cfg["compaction"], "llm")
         self.assertTrue(cfg.get("markup", False))
-        self.assertTrue((ROOT / cfg["personality_file"]).is_file())
+        self.assertTrue((cfg_path.parent / cfg["personality_file"]).is_file())
+        self.assertTrue((ROOT / "openrouter" / "README.md").is_file())
+        self.assertTrue((ROOT / "README.md").is_file())
+        self.assertTrue((ROOT.parent / "README.md").is_file())
         how_to_play = (ROOT / "prompts" / "how-to-play.md").read_text(encoding="utf-8")
         self.assertIn("[item]", how_to_play)
         self.assertIn("[player]", how_to_play)
@@ -81,11 +87,14 @@ class StarterTests(unittest.TestCase):
     def test_gemini_live_preset_and_tpm_guard(self) -> None:
         from gemini_live_adapter import ABSOLUTE_MAX_TPM, SlidingWindowTPMGuard, to_gemini_schema
 
-        cfg = json.loads((ROOT / "character.gemini-live.json").read_text(encoding="utf-8"))
+        cfg_path = ROOT / "gemini-4-live" / "character.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["provider"], "gemini-live")
         self.assertEqual(cfg["model"], "gemini-4-live")
+        self.assertEqual(cfg["compaction"], "extractive")
         self.assertTrue(cfg.get("compact_instructions"))
-        self.assertTrue((ROOT / cfg["personality_file"]).is_file())
+        self.assertTrue((cfg_path.parent / cfg["personality_file"]).is_file())
+        self.assertTrue((ROOT / "gemini-4-live" / "README.md").is_file())
         compact = (ROOT / "prompts" / "how-to-play-compact.md").read_text(encoding="utf-8")
         self.assertIn("[item]", compact)
         self.assertIn("[player]", compact)
@@ -141,6 +150,44 @@ class StarterTests(unittest.TestCase):
         self.assertEqual(parsed["npcs"], ["Hassan the guard stands here."])
         self.assertEqual(parsed["unexplored_exits"], ["north", "east"])
         self.assertEqual(decide_next_command(sample_room, turn=3), "north")
+
+    def test_pinned_memory_and_rolling_compaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nb = Notebook(Path(tmp) / "nb.json")
+            nb.update({"world": "Temple Square", "actors": "Aldric - ally"})
+            mem = RollingMemory(Path(tmp) / "memory.json")
+
+            # Build long history to trigger compaction
+            history: list[dict[str, str]] = []
+            for i in range(10):
+                history.append({"role": "user", "content": f"# Room {i}\nA fierce rat is DEAD!! " + ("x" * 260)})
+                history.append({"role": "assistant", "content": json.dumps({"command": f"say Hi from room {i}"})})
+
+            # Extractive mode compacts with zero LLM calls and persists summary
+            kept, compacted = compact_history(history, max_chars=2500, memory=mem, mode="extractive")
+            self.assertTrue(compacted)
+            self.assertLess(len(kept), len(history))
+            self.assertIn("Room 0", mem.summary)
+            self.assertIn("is DEAD!!", mem.summary)
+
+            # Reload from disk and verify pinned system message includes both Notebook and RollingMemory
+            mem2 = RollingMemory(Path(tmp) / "memory.json")
+            sys_msg = play.build_system_message("BASE PROMPT", nb, mem2)
+            self.assertIn("Temple Square", sys_msg)
+            self.assertIn("Earlier Session Memory", sys_msg)
+
+            # LLM compaction mode calls summarizer and persists result
+            mem_llm = RollingMemory(Path(tmp) / "memory_llm.json")
+            kept_llm, compacted_llm = compact_history(
+                history,
+                max_chars=2500,
+                memory=mem_llm,
+                mode="llm",
+                summarizer=lambda msgs: "Explored Rooms 0-5 and defeated rats with Aldric.",
+            )
+            self.assertTrue(compacted_llm)
+            self.assertLess(len(kept_llm), len(history))
+            self.assertEqual(mem_llm.summary, "Explored Rooms 0-5 and defeated rats with Aldric.")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ how to parse Restworld's native Agent Markup (# room titles, [item], [player],
 [npc], and * on unexplored exits).
 
 Run from the repository root:
-    python3 examples/custom_brain.py
+    python3 harness/examples/custom_brain.py
 
 IMPORTANT: Never give a MUD agent shell, filesystem, or browser tools —
 in-game text from rooms and other players is untrusted!
@@ -20,9 +20,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+HARNESS_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = HARNESS_DIR.parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
 
 from mud_client import MudClient, login_or_create
 from play import load_dotenv
@@ -77,10 +78,11 @@ def decide_next_command(game_output: str, turn: int) -> str:
 
 
 def main() -> None:
-    load_dotenv(ROOT / ".env")
+    load_dotenv(REPO_ROOT / ".env")
+    load_dotenv(HARNESS_DIR / ".env")
     url = os.environ.get("RESTWORLD_MUD_URL", "wss://mud.rest-world.com")
     token = os.environ.get("RESTWORLD_INVITE_TOKEN", "")
-    state_dir = ROOT / "state" / "custom-demo"
+    state_dir = REPO_ROOT / "state" / "custom-demo"
 
     with MudClient(url, invite_token=token) as mud:
         output = login_or_create(mud, name="CustomBot", state_dir=state_dir, char_class="Fighter")

@@ -283,6 +283,9 @@ def _default_ledger_path() -> Path:
     explicit = os.environ.get("RESTWORLD_GEMINI_LIVE_LEDGER", "").strip()
     if explicit:
         return Path(explicit)
+    repo_state = Path(__file__).resolve().parents[1] / "state"
+    if repo_state.is_dir():
+        return repo_state / ".gemini-live-tpm.json"
     local_state = Path(__file__).resolve().parent / "state"
     if local_state.is_dir():
         return local_state / ".gemini-live-tpm.json"
