@@ -418,7 +418,7 @@ def _receive_live_turn(
                 for part in mt.get("parts") or []:
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
                         transcript_chunks.append(part["text"])
-            if sc.get("turnComplete"):
+            if sc.get("turnComplete") and transcript_chunks:
                 break
     return tool_args, call_id, transcript_chunks, usage_meta, go_away
 
@@ -562,9 +562,18 @@ def complete_gemini_live(
                                 {
                                     "id": _PERSISTENT_SESSION.pending_call_id,
                                     "name": tool_name,
-                                    "response": {"observation": new_obs},
+                                    "response": {"status": "ok"},
+                                    "scheduling": "SILENT",
                                 }
                             ]
+                        }
+                    }
+                )
+                _PERSISTENT_SESSION.ws.send_json(
+                    {
+                        "clientContent": {
+                            "turns": [{"role": "user", "parts": [{"text": new_obs}]}],
+                            "turnComplete": True,
                         }
                     }
                 )
