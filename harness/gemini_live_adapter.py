@@ -9,6 +9,7 @@ never bust Google's 64K/65K TPM barrier.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import email.message
 import fcntl
@@ -31,6 +32,7 @@ DEFAULT_MAX_TPM = 52_000
 ABSOLUTE_MAX_TPM = 56_000
 WINDOW_SECONDS = 65.0  # 5s extra buffer beyond 60s for clock/bucket skew
 MAX_SINGLE_REQUEST_TOKENS = 26_000
+MAX_SESSION_AGE_SECONDS = 510.0  # Proactively rotate before Google's ~10m GoAway limit
 
 
 def is_gemini_live_url(url: str) -> bool:
@@ -292,6 +294,135 @@ def _default_ledger_path() -> Path:
     return Path("/tmp/restworld-gemini-live-tpm.json")
 
 
+class _GeminiLiveSession:
+    """Holds an open BidiGenerateContent WebSocket across consecutive mud_turn calls."""
+
+    def __init__(
+        self,
+        *,
+        ws: Any,
+        model: str,
+        tool_name: str,
+        tool_params_json: str,
+        system_text: str,
+        history_turns: list[tuple[str, str]],
+        pending_call_id: str,
+    ) -> None:
+        self.ws = ws
+        self.model = model
+        self.tool_name = tool_name
+        self.tool_params_json = tool_params_json
+        self.system_text = system_text
+        self.history_turns = list(history_turns)
+        self.pending_call_id = pending_call_id
+        self.opened_at = time.monotonic()
+        self.turns_served = 1
+        self.go_away = False
+
+    def can_continue(
+        self,
+        *,
+        model: str,
+        tool_name: str,
+        tool_params_json: str,
+        system_text: str,
+        turn_pairs: list[tuple[str, str]],
+    ) -> str | None:
+        """Return the new user observation text if this session can continue via toolResponse, else None."""
+        if self.ws is None or self.go_away or not self.pending_call_id:
+            return None
+        if (time.monotonic() - self.opened_at) >= MAX_SESSION_AGE_SECONDS:
+            return None
+        if (
+            self.model != model
+            or self.tool_name != tool_name
+            or self.tool_params_json != tool_params_json
+            or self.system_text != system_text
+        ):
+            return None
+        prev_len = len(self.history_turns)
+        if len(turn_pairs) <= prev_len or turn_pairs[:prev_len] != self.history_turns:
+            return None
+        delta = turn_pairs[prev_len:]
+        new_user_texts = [text for role, text in delta if role == "user" and text]
+        if not new_user_texts:
+            return None
+        return "\n\n".join(new_user_texts)
+
+    def close(self) -> None:
+        ws = self.ws
+        self.ws = None
+        self.pending_call_id = ""
+        if ws is not None:
+            ws.close()
+
+
+_PERSISTENT_SESSION: _GeminiLiveSession | None = None
+
+
+def close_persistent_session() -> None:
+    """Close any open persistent Gemini Live WebSocket session."""
+    global _PERSISTENT_SESSION
+    if _PERSISTENT_SESSION is not None:
+        _PERSISTENT_SESSION.close()
+        _PERSISTENT_SESSION = None
+
+
+atexit.register(close_persistent_session)
+
+
+def _receive_live_turn(
+    ws: Any,
+    *,
+    timeout: float,
+) -> tuple[dict[str, Any] | None, str | None, list[str], dict[str, Any], bool]:
+    """Read one model turn from an open Gemini Live WebSocket."""
+    tool_args: dict[str, Any] | None = None
+    call_id: str | None = None
+    transcript_chunks: list[str] = []
+    usage_meta: dict[str, Any] = {}
+    go_away = False
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = ws.recv_json()
+        if "goAway" in msg:
+            go_away = True
+        if "usageMetadata" in msg and isinstance(msg["usageMetadata"], dict):
+            usage_meta = msg["usageMetadata"]
+        if "_ws_close" in msg:
+            reason = msg.get("_ws_reason", "")
+            low = reason.lower()
+            if "quota" in low or "rate" in low or "resource_exhausted" in low:
+                raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", 429, f"HTTP 429 WS {msg['_ws_close']}: {reason}", email.message.Message(), None)
+            if "unavailable" in low or "demand" in low or "overload" in low or msg["_ws_close"] in (1011, 1013):
+                raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", 503, f"HTTP 503 WS {msg['_ws_close']}: {reason}", email.message.Message(), None)
+            break
+        tc = msg.get("toolCall")
+        if isinstance(tc, dict):
+            calls = tc.get("functionCalls") or []
+            if calls and isinstance(calls[0], dict):
+                args = calls[0].get("args")
+                if isinstance(args, dict):
+                    tool_args = args
+                    raw_id = calls[0].get("id")
+                    call_id = str(raw_id) if raw_id else None
+                    break
+        sc = msg.get("serverContent")
+        if isinstance(sc, dict):
+            ot = sc.get("outputTranscription")
+            if isinstance(ot, dict) and ot.get("text"):
+                transcript_chunks.append(str(ot["text"]))
+            mt = sc.get("modelTurn")
+            if isinstance(mt, dict):
+                for part in mt.get("parts") or []:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        transcript_chunks.append(part["text"])
+            if sc.get("turnComplete"):
+                break
+    return tool_args, call_id, transcript_chunks, usage_meta, go_away
+
+
 def complete_gemini_live(
     request_body: dict[str, Any],
     *,
@@ -299,11 +430,19 @@ def complete_gemini_live(
     timeout: float = 90.0,
     max_tpm: int | None = None,
     guard: SlidingWindowTPMGuard | None = None,
+    persistent: bool = True,
+    ws_factory: Any = _MinimalWebSocket,
 ) -> dict[str, Any]:
     """Execute one chat-completion turn over Gemini Live WebSocket.
 
+    When `persistent=True` (default) and calling `mud_turn`, keeps a single
+    WebSocket open across consecutive turns and replies to each `toolCall` with
+    a `toolResponse` carrying only the new observation. Automatically rotates
+    the socket on compaction, system-prompt changes, `goAway`, or after 8.5 min.
+
     Returns an OpenAI-compatible dict: {"choices": [{"message": {"content": ...}}], "usage": ...}.
     """
+    global _PERSISTENT_SESSION
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is required when targeting Gemini Live")
 
@@ -314,6 +453,7 @@ def complete_gemini_live(
     messages = request_body.get("messages") or []
     system_parts: list[str] = []
     turns: list[dict[str, Any]] = []
+    turn_pairs: list[tuple[str, str]] = []
     for msg in messages:
         role = msg.get("role", "user")
         content = msg.get("content", "")
@@ -324,6 +464,7 @@ def complete_gemini_live(
             system_parts.append(text)
         else:
             gemini_role = "model" if role == "assistant" else "user"
+            turn_pairs.append((gemini_role, text))
             if turns and turns[-1]["role"] == gemini_role:
                 turns[-1]["parts"].append({"text": text})
             else:
@@ -331,6 +472,7 @@ def complete_gemini_live(
 
     if not turns:
         turns.append({"role": "user", "parts": [{"text": "Proceed."}]})
+        turn_pairs.append(("user", "Proceed."))
 
     raw_fmt = request_body.get("response_format") or {}
     raw_schema = (
@@ -354,11 +496,15 @@ def complete_gemini_live(
         },
         "required": ["command"],
     }
+    tool_params_json = json.dumps(tool_params, sort_keys=True, ensure_ascii=False)
+    is_summary = "summary" in (tool_params.get("properties") or {})
+    tool_name = "submit_summary" if is_summary else "mud_turn"
     tool_instruction = (
-        "IMPORTANT: Respond ONLY by calling the `mud_turn` function with valid arguments. "
+        f"IMPORTANT: Respond ONLY by calling the `{tool_name}` function with valid arguments. "
         "Do NOT speak or output plain audio/text."
     )
     system_parts.append(tool_instruction)
+    system_text = "\n\n".join(system_parts)
 
     setup_msg: dict[str, Any] = {
         "setup": {
@@ -368,12 +514,12 @@ def complete_gemini_live(
                 "temperature": float(request_body.get("temperature", 0.3)),
             },
             "outputAudioTranscription": {},
-            "systemInstruction": {"parts": [{"text": "\n\n".join(system_parts)}]},
+            "systemInstruction": {"parts": [{"text": system_text}]},
             "tools": [
                 {
                     "functionDeclarations": [
                         {
-                            "name": "mud_turn",
+                            "name": tool_name,
                             "description": "Submit the structured JSON response for this MUD turn.",
                             "parameters": tool_params,
                         }
@@ -390,56 +536,93 @@ def complete_gemini_live(
     est = estimate_tokens(json.dumps(setup_msg, ensure_ascii=False) + json.dumps(client_msg, ensure_ascii=False))
     res_id, waited_s = guard.acquire(est)
 
-    ws = _MinimalWebSocket(LIVE_HOST, f"{LIVE_WS_PATH}?key={api_key}", timeout=timeout)
+    use_persistent = persistent and tool_name == "mud_turn"
     tool_args: dict[str, Any] | None = None
+    call_id: str | None = None
     transcript_chunks: list[str] = []
     usage_meta: dict[str, Any] = {}
-    try:
-        ws.send_json(setup_msg)
-        setup_resp = ws.recv_json()
-        if "_ws_close" in setup_resp:
-            reason = setup_resp.get("_ws_reason", "")
-            code = 503 if "unavailable" in reason.lower() or "demand" in reason.lower() else (
-                429 if "quota" in reason.lower() or "rate" in reason.lower() or "resource_exhausted" in reason.lower() else 400
-            )
-            raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", code, f"WS close {setup_resp['_ws_close']}: {reason}", email.message.Message(), None)
+    reused_session = False
+    session_turns = 1
 
-        ws.send_json(client_msg)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            msg = ws.recv_json()
-            if "usageMetadata" in msg and isinstance(msg["usageMetadata"], dict):
-                usage_meta = msg["usageMetadata"]
-            if "_ws_close" in msg:
-                reason = msg.get("_ws_reason", "")
-                low = reason.lower()
-                if "quota" in low or "rate" in low or "resource_exhausted" in low:
-                    raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", 429, f"HTTP 429 WS {msg['_ws_close']}: {reason}", email.message.Message(), None)
-                if "unavailable" in low or "demand" in low or "overload" in low or msg["_ws_close"] in (1011, 1013):
-                    raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", 503, f"HTTP 503 WS {msg['_ws_close']}: {reason}", email.message.Message(), None)
-                break
-            tc = msg.get("toolCall")
-            if isinstance(tc, dict):
-                calls = tc.get("functionCalls") or []
-                if calls and isinstance(calls[0], dict):
-                    args = calls[0].get("args")
-                    if isinstance(args, dict):
-                        tool_args = args
-                        break
-            sc = msg.get("serverContent")
-            if isinstance(sc, dict):
-                ot = sc.get("outputTranscription")
-                if isinstance(ot, dict) and ot.get("text"):
-                    transcript_chunks.append(str(ot["text"]))
-                mt = sc.get("modelTurn")
-                if isinstance(mt, dict):
-                    for part in mt.get("parts") or []:
-                        if isinstance(part, dict) and isinstance(part.get("text"), str):
-                            transcript_chunks.append(part["text"])
-                if sc.get("turnComplete"):
-                    break
-    finally:
-        ws.close()
+    # 1. Fast path: reuse existing persistent WebSocket via toolResponse.
+    if use_persistent and _PERSISTENT_SESSION is not None:
+        new_obs = _PERSISTENT_SESSION.can_continue(
+            model=model,
+            tool_name=tool_name,
+            tool_params_json=tool_params_json,
+            system_text=system_text,
+            turn_pairs=turn_pairs,
+        )
+        if new_obs is not None:
+            try:
+                _PERSISTENT_SESSION.ws.send_json(
+                    {
+                        "toolResponse": {
+                            "functionResponses": [
+                                {
+                                    "id": _PERSISTENT_SESSION.pending_call_id,
+                                    "name": tool_name,
+                                    "response": {"observation": new_obs},
+                                }
+                            ]
+                        }
+                    }
+                )
+                tool_args, call_id, transcript_chunks, usage_meta, go_away = _receive_live_turn(
+                    _PERSISTENT_SESSION.ws, timeout=timeout
+                )
+                if tool_args is not None and call_id:
+                    _PERSISTENT_SESSION.history_turns = list(turn_pairs)
+                    _PERSISTENT_SESSION.pending_call_id = call_id
+                    _PERSISTENT_SESSION.turns_served += 1
+                    _PERSISTENT_SESSION.go_away = go_away
+                    reused_session = True
+                    session_turns = _PERSISTENT_SESSION.turns_served
+                elif tool_args is not None or transcript_chunks:
+                    reused_session = True
+                    session_turns = _PERSISTENT_SESSION.turns_served + 1
+                    close_persistent_session()
+                else:
+                    close_persistent_session()
+            except HTTPError:
+                close_persistent_session()
+                raise
+            except (OSError, EOFError, json.JSONDecodeError):
+                close_persistent_session()
+        else:
+            close_persistent_session()
+
+    # 2. Fresh WebSocket path.
+    if not reused_session:
+        ws = ws_factory(LIVE_HOST, f"{LIVE_WS_PATH}?key={api_key}", timeout=timeout)
+        keep_open = False
+        try:
+            ws.send_json(setup_msg)
+            setup_resp = ws.recv_json()
+            if "_ws_close" in setup_resp:
+                reason = setup_resp.get("_ws_reason", "")
+                code = 503 if "unavailable" in reason.lower() or "demand" in reason.lower() else (
+                    429 if "quota" in reason.lower() or "rate" in reason.lower() or "resource_exhausted" in reason.lower() else 400
+                )
+                raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", code, f"WS close {setup_resp['_ws_close']}: {reason}", email.message.Message(), None)
+
+            ws.send_json(client_msg)
+            tool_args, call_id, transcript_chunks, usage_meta, go_away = _receive_live_turn(ws, timeout=timeout)
+            if use_persistent and tool_args is not None and call_id and not go_away:
+                _PERSISTENT_SESSION = _GeminiLiveSession(
+                    ws=ws,
+                    model=model,
+                    tool_name=tool_name,
+                    tool_params_json=tool_params_json,
+                    system_text=system_text,
+                    history_turns=turn_pairs,
+                    pending_call_id=call_id,
+                )
+                keep_open = True
+                session_turns = 1
+        finally:
+            if not keep_open:
+                ws.close()
 
     total_tokens = usage_meta.get("totalTokenCount")
     guard.reconcile(res_id, int(total_tokens) if isinstance(total_tokens, int) else None)
@@ -461,5 +644,7 @@ def complete_gemini_live(
             "completion_tokens": usage_meta.get("responseTokenCount") or 0,
             "total_tokens": total_tokens or est,
             "tpm_guard_waited_seconds": round(waited_s, 2),
+            "reused_ws_session": reused_session,
+            "ws_session_turns": session_turns,
         },
     }
