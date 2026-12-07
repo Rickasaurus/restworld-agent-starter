@@ -189,6 +189,72 @@ class StarterTests(unittest.TestCase):
             self.assertLess(len(kept_llm), len(history))
             self.assertEqual(mem_llm.summary, "Explored Rooms 0-5 and defeated rats with Aldric.")
 
+    def test_gemini_live_persistent_session_reuses_socket_and_rotates(self) -> None:
+        from gemini_live_adapter import SlidingWindowTPMGuard, close_persistent_session, complete_gemini_live
+
+        class FakeWS:
+            created: list["FakeWS"] = []
+
+            def __init__(self, host, path, timeout=60.0) -> None:
+                self.sent: list[dict] = []
+                self.closed = False
+                self.idx = len(FakeWS.created)
+                self._turn = 0
+                FakeWS.created.append(self)
+
+            def send_json(self, obj: dict) -> None:
+                self.sent.append(obj)
+
+            def recv_json(self) -> dict:
+                last = self.sent[-1]
+                if "setup" in last:
+                    return {"setupComplete": {}}
+                self._turn += 1
+                return {
+                    "usageMetadata": {"promptTokenCount": 500 + self._turn * 40, "responseTokenCount": 10, "totalTokenCount": 510 + self._turn * 40},
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": f"call_{self.idx}_{self._turn}", "name": "mud_turn", "args": {"command": f"step{self._turn}"}}
+                        ]
+                    },
+                }
+
+            def close(self) -> None:
+                self.closed = True
+
+        close_persistent_session()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                guard = SlidingWindowTPMGuard(Path(td) / "tpm.json", max_tpm=52_000)
+                base_msgs = [
+                    {"role": "system", "content": "Play the MUD."},
+                    {"role": "user", "content": "# Temple Square"},
+                ]
+                r1 = complete_gemini_live({"model": "gemini-4-live", "messages": list(base_msgs)}, api_key="k", guard=guard, ws_factory=FakeWS)
+                self.assertEqual(len(FakeWS.created), 1)
+                self.assertFalse(r1["usage"]["reused_ws_session"])
+
+                msgs2 = base_msgs + [
+                    {"role": "assistant", "content": '{"command": "step1"}'},
+                    {"role": "user", "content": "# Northern Gate"},
+                ]
+                r2 = complete_gemini_live({"model": "gemini-4-live", "messages": msgs2}, api_key="k", guard=guard, ws_factory=FakeWS)
+                self.assertEqual(len(FakeWS.created), 1)
+                self.assertTrue(r2["usage"]["reused_ws_session"])
+                self.assertEqual(FakeWS.created[0].sent[-2]["toolResponse"]["functionResponses"][0]["scheduling"], "SILENT")
+                self.assertIn("clientContent", FakeWS.created[0].sent[-1])
+
+                msgs3 = [
+                    {"role": "system", "content": "Play the MUD."},
+                    {"role": "user", "content": "Compacted summary"},
+                ]
+                r3 = complete_gemini_live({"model": "gemini-4-live", "messages": msgs3}, api_key="k", guard=guard, ws_factory=FakeWS)
+                self.assertEqual(len(FakeWS.created), 2)
+                self.assertTrue(FakeWS.created[0].closed)
+                self.assertFalse(r3["usage"]["reused_ws_session"])
+        finally:
+            close_persistent_session()
+
 
 if __name__ == "__main__":
     unittest.main()

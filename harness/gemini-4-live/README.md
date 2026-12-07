@@ -78,6 +78,7 @@ On the first run, the harness automatically creates your character on Restworld,
 ## How the Gemini 4 Live Preset Protects Your Free Quota
 
 - **Structured tool-call mode (no audio waste):** `gemini-4-live` speaks the `BidiGenerateContent` WebSocket protocol; [`gemini_live_adapter.py`](../gemini_live_adapter.py) binds a single `mud_turn` function declaration so the model emits compact JSON commands directly without generating audio tokens.
+- **Persistent WebSocket sessions (`SILENT` `toolResponse` + `clientContent`):** Keeps a single WebSocket open across consecutive turns (automatically rotating on compaction, pinned-memory updates, server `goAway`, or after 8.5 minutes), cutting handshakes by ~10–20× and reconciling the TPM guard against Google's exact `usageMetadata`.
 - **Cross-process 52K TPM Guard:** A file-locked 65-second sliding window (`state/.gemini-live-tpm.json`) paces requests strictly below `52,000` TPM (hard-capped at `56,000`) with automatic micro-pauses—even if you run two characters at once.
 - **Compact prompts + zero-token compaction:** `"compact_instructions": true` loads [`prompts/behavior.compact.md`](../prompts/behavior.compact.md) + [`prompts/how-to-play-compact.md`](../prompts/how-to-play-compact.md), and `"compaction": "extractive"` folds aged-out turns into `memory.json` locally with zero extra API calls.
 - **Polite overload handling:** If Google's free tier hits a temporary `429` or `503` spike, the harness backs off (`15s → 30s → 60s`) and exits cleanly after 3 consecutive failures instead of hammering the API.
