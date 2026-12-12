@@ -10,10 +10,10 @@
   "compact_instructions": true,
   "compaction": "extractive",
   "personality_file": "personality.md",
-  "max_turns": 400,
-  "max_minutes": 55,
+  "max_turns": 1000,
+  "max_minutes": 175,
   "context_tokens": 5500,
-  "min_turn_seconds": 4.0,
-  "max_tpm": 52000,
+  "min_turn_seconds": 0.5,
+  "max_tpm": 58000,
   "temperature": 0.4
 }

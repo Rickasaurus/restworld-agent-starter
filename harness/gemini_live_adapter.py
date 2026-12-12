@@ -28,11 +28,16 @@ LIVE_HOST = "generativelanguage.googleapis.com"
 LIVE_WS_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
 # Hard safety limits below Google's 64K/65K TPM ceiling.
-DEFAULT_MAX_TPM = 52_000
-ABSOLUTE_MAX_TPM = 56_000
-WINDOW_SECONDS = 65.0  # 5s extra buffer beyond 60s for clock/bucket skew
+# 58,000 tokens over a 62s sliding window = ~56,129 sustained TPM (~87.7% of 64K),
+# leaving ~6K-8K TPM safety margin for tokenizer variance and thoughtsTokenCount.
+DEFAULT_MAX_TPM = 58_000
+ABSOLUTE_MAX_TPM = 60_000
+WINDOW_SECONDS = 62.0  # 2s buffer beyond 60s for clock/bucket skew
 MAX_SINGLE_REQUEST_TOKENS = 26_000
 MAX_SESSION_AGE_SECONDS = 510.0  # Proactively rotate before Google's ~10m GoAway limit
+DEFAULT_BYTES_PER_TOKEN = 3.6
+MIN_BYTES_PER_TOKEN = 3.2
+MAX_BYTES_PER_TOKEN = 4.6
 
 
 def is_gemini_live_url(url: str) -> bool:
@@ -42,14 +47,29 @@ def is_gemini_live_url(url: str) -> bool:
     )
 
 
-def estimate_tokens(text: str) -> int:
-    """Conservative token estimator (~3.6 UTF-8 bytes/token + 256 output headroom)."""
+def estimate_tokens(text: str, *, bytes_per_token: float = DEFAULT_BYTES_PER_TOKEN) -> int:
+    """Calibrated conservative token estimator (+6% safety margin + 192 output/thought headroom)."""
+    bpt = min(MAX_BYTES_PER_TOKEN, max(MIN_BYTES_PER_TOKEN, float(bytes_per_token)))
     raw_bytes = len(text.encode("utf-8", errors="replace"))
-    return max(256, math.ceil(raw_bytes / 3.6) + 256)
+    return max(256, math.ceil((raw_bytes / bpt) * 1.06) + 192)
+
+
+def extract_actual_tokens(usage_meta: dict[str, Any] | None) -> int | None:
+    """Extract exact total billed tokens from Gemini Live usageMetadata (incl. thoughts)."""
+    if not isinstance(usage_meta, dict):
+        return None
+    total = usage_meta.get("totalTokenCount")
+    prompt = usage_meta.get("promptTokenCount") or 0
+    resp = usage_meta.get("responseTokenCount") or 0
+    thoughts = usage_meta.get("thoughtsTokenCount") or 0
+    parts_sum = int(prompt) + int(resp) + int(thoughts)
+    total_int = int(total) if isinstance(total, int) else 0
+    best = max(total_int, parts_sum)
+    return best if best > 0 else None
 
 
 class SlidingWindowTPMGuard:
-    """Cross-process file-locked 65-second sliding-window token-per-minute guard."""
+    """Cross-process file-locked sliding-window TPM guard with smooth pacing & calibration."""
 
     def __init__(
         self,
@@ -58,45 +78,73 @@ class SlidingWindowTPMGuard:
         max_tpm: int = DEFAULT_MAX_TPM,
         window_seconds: float = WINDOW_SECONDS,
         max_single_request: int = MAX_SINGLE_REQUEST_TOKENS,
+        smooth_pacing: bool = True,
         clock=time.time,
         sleeper=time.sleep,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self.max_tpm = min(max(1_000, int(max_tpm)), ABSOLUTE_MAX_TPM)
+        self.effective_max_tpm = self.max_tpm
         self.window_seconds = float(window_seconds)
         self.max_single_request = int(max_single_request)
+        self.smooth_pacing = bool(smooth_pacing)
         self._clock = clock
         self._sleeper = sleeper
 
-    def _read_entries(self, fh) -> list[dict[str, Any]]:
+    def _read_state(self, fh) -> tuple[list[dict[str, Any]], float]:
         fh.seek(0)
         raw = fh.read().strip()
         if not raw:
-            return []
+            return [], DEFAULT_BYTES_PER_TOKEN
         try:
             data = json.loads(raw)
             if isinstance(data, list):
-                return [e for e in data if isinstance(e, dict) and "ts" in e and "tokens" in e]
-        except json.JSONDecodeError:
+                entries = [e for e in data if isinstance(e, dict) and "ts" in e and "tokens" in e]
+                return entries, DEFAULT_BYTES_PER_TOKEN
+            if isinstance(data, dict):
+                raw_entries = data.get("entries")
+                entries = (
+                    [e for e in raw_entries if isinstance(e, dict) and "ts" in e and "tokens" in e]
+                    if isinstance(raw_entries, list)
+                    else []
+                )
+                bpt = float(data.get("bpt", DEFAULT_BYTES_PER_TOKEN))
+                bpt = min(MAX_BYTES_PER_TOKEN, max(MIN_BYTES_PER_TOKEN, bpt))
+                return entries, bpt
+        except (json.JSONDecodeError, TypeError, ValueError):
             pass
-        return []
+        return [], DEFAULT_BYTES_PER_TOKEN
 
-    def _write_entries(self, fh, entries: list[dict[str, Any]]) -> None:
+    def _write_state(self, fh, entries: list[dict[str, Any]], bpt: float) -> None:
         fh.seek(0)
         fh.truncate()
-        fh.write(json.dumps(entries))
+        fh.write(json.dumps({"entries": entries, "bpt": round(bpt, 4)}))
         fh.flush()
 
+    def current_bytes_per_token(self) -> float:
+        if not self.ledger_path.exists():
+            return DEFAULT_BYTES_PER_TOKEN
+        try:
+            with self.ledger_path.open("r", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                try:
+                    _, bpt = self._read_state(fh)
+                    return bpt
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            return DEFAULT_BYTES_PER_TOKEN
+
     def acquire(self, est_tokens: int) -> tuple[str, float]:
-        """Block until est_tokens fits strictly under max_tpm in the 65s window."""
+        """Block until est_tokens fits strictly under effective_max_tpm in the sliding window."""
         est_tokens = int(est_tokens)
         if est_tokens > self.max_single_request:
             raise ValueError(
                 f"Gemini Live request too large ({est_tokens} est tokens > "
                 f"{self.max_single_request} single-request safety cap)"
             )
-        if est_tokens > self.max_tpm:
-            raise ValueError(f"Request ({est_tokens} tokens) exceeds max_tpm ({self.max_tpm})")
+        if est_tokens > self.effective_max_tpm:
+            raise ValueError(f"Request ({est_tokens} tokens) exceeds max_tpm ({self.effective_max_tpm})")
 
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         res_id = f"{os.getpid()}-{int(self._clock() * 1000)}-{os.urandom(4).hex()}"
@@ -108,44 +156,86 @@ class SlidingWindowTPMGuard:
                 try:
                     now = self._clock()
                     cutoff = now - self.window_seconds
-                    entries = [e for e in self._read_entries(fh) if float(e["ts"]) > cutoff]
-                    used = sum(int(e["tokens"]) for e in entries)
-                    if used + est_tokens <= self.max_tpm:
-                        entries.append({"id": res_id, "ts": now, "tokens": est_tokens})
-                        self._write_entries(fh, entries)
-                        return res_id, total_waited
+                    entries, bpt = self._read_state(fh)
+                    entries = [e for e in entries if float(e["ts"]) > cutoff]
                     entries.sort(key=lambda e: float(e["ts"]))
-                    freed = 0
-                    needed = (used + est_tokens) - self.max_tpm
-                    wake_at = now + 1.0
-                    for entry in entries:
-                        freed += int(entry["tokens"])
-                        wake_at = float(entry["ts"]) + self.window_seconds + 0.5
-                        if freed >= needed:
-                            break
-                    sleep_s = max(0.5, wake_at - now)
+                    used = sum(int(e["tokens"]) for e in entries)
+
+                    if used + est_tokens <= self.effective_max_tpm:
+                        smooth_wait = 0.0
+                        if self.smooth_pacing and len(entries) >= 3:
+                            oldest_expiry = max(0.0, float(entries[0]["ts"]) + self.window_seconds - now)
+                            headroom = self.effective_max_tpm - used
+                            slots_left = max(1.0, (headroom / max(est_tokens, 1)) + 1.0)
+                            target_interval = oldest_expiry / slots_left
+                            since_last = max(0.0, now - float(entries[-1]["ts"]))
+                            if since_last < target_interval:
+                                smooth_wait = min(12.0, target_interval - since_last)
+                        if smooth_wait < 0.05:
+                            entries.append({"id": res_id, "ts": now, "tokens": est_tokens})
+                            self._write_state(fh, entries, bpt)
+                            return res_id, total_waited
+                        sleep_s = smooth_wait
+                    else:
+                        freed = 0
+                        needed = (used + est_tokens) - self.effective_max_tpm
+                        wake_at = now + 0.5
+                        for entry in entries:
+                            freed += int(entry["tokens"])
+                            wake_at = float(entry["ts"]) + self.window_seconds + 0.25
+                            if freed >= needed:
+                                break
+                        sleep_s = max(0.25, wake_at - now)
                 finally:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             self._sleeper(sleep_s)
             total_waited += sleep_s
 
-    def reconcile(self, res_id: str, actual_tokens: int | None) -> None:
-        """Update a reservation upward if actual usageMetadata exceeded our estimate."""
-        if not actual_tokens or actual_tokens <= 0 or not self.ledger_path.exists():
+    def reconcile(
+        self,
+        res_id: str,
+        actual_tokens: int | None,
+        *,
+        prompt_bytes: int | None = None,
+        actual_prompt_tokens: int | None = None,
+    ) -> None:
+        """Reconcile reservation to exact billed tokens (up or down) and calibrate bytes/token."""
+        if not self.ledger_path.exists():
+            return
+        has_actual = isinstance(actual_tokens, int) and actual_tokens > 0
+        has_cal = (
+            isinstance(prompt_bytes, int)
+            and prompt_bytes > 200
+            and isinstance(actual_prompt_tokens, int)
+            and actual_prompt_tokens > 100
+        )
+        if not has_actual and not has_cal:
             return
         with self.ledger_path.open("a+", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
-                entries = self._read_entries(fh)
+                entries, bpt = self._read_state(fh)
                 changed = False
-                for entry in entries:
-                    if entry.get("id") == res_id and int(actual_tokens) > int(entry["tokens"]):
-                        entry["tokens"] = int(actual_tokens)
+                if has_actual:
+                    for entry in entries:
+                        if entry.get("id") == res_id and int(entry["tokens"]) != int(actual_tokens):
+                            entry["tokens"] = int(actual_tokens)
+                            changed = True
+                if has_cal:
+                    observed = min(MAX_BYTES_PER_TOKEN, max(MIN_BYTES_PER_TOKEN, prompt_bytes / actual_prompt_tokens))
+                    new_bpt = round(0.8 * bpt + 0.2 * observed, 4)
+                    if new_bpt != bpt:
+                        bpt = new_bpt
                         changed = True
                 if changed:
-                    self._write_entries(fh, entries)
+                    self._write_state(fh, entries, bpt)
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def note_rate_limit(self) -> int:
+        """Step down effective_max_tpm by 10% (min 32K) if Google returns HTTP 429."""
+        self.effective_max_tpm = max(32_000, int(self.effective_max_tpm * 0.90))
+        return self.effective_max_tpm
 
 
 def to_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -371,6 +461,38 @@ def close_persistent_session() -> None:
 atexit.register(close_persistent_session)
 
 
+_DEFAULT_GUARD: SlidingWindowTPMGuard | None = None
+
+
+def _get_default_guard(max_tpm: int) -> SlidingWindowTPMGuard:
+    global _DEFAULT_GUARD
+    ledger = _default_ledger_path()
+    if (
+        _DEFAULT_GUARD is None
+        or _DEFAULT_GUARD.ledger_path != ledger
+        or _DEFAULT_GUARD.max_tpm != min(max(1_000, int(max_tpm)), ABSOLUTE_MAX_TPM)
+    ):
+        _DEFAULT_GUARD = SlidingWindowTPMGuard(ledger, max_tpm=max_tpm)
+    return _DEFAULT_GUARD
+
+
+def _sanitize_tool_args(args: dict[str, Any], tool_params: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap stringified JSON objects when Gemini Live emits a dict field as a JSON string."""
+    props = (tool_params.get("properties") or {}) if isinstance(tool_params, dict) else {}
+    cleaned = dict(args)
+    for key, val in list(cleaned.items()):
+        expected = props.get(key)
+        if isinstance(val, str) and val.strip().startswith("{"):
+            if not isinstance(expected, dict) or expected.get("type") == "OBJECT":
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, dict):
+                        cleaned[key] = parsed
+                except json.JSONDecodeError:
+                    pass
+    return cleaned
+
+
 def _receive_live_turn(
     ws: Any,
     *,
@@ -532,8 +654,11 @@ def complete_gemini_live(
 
     if guard is None:
         effective_tpm = max_tpm or int(os.environ.get("RESTWORLD_GEMINI_LIVE_MAX_TPM", str(DEFAULT_MAX_TPM)))
-        guard = SlidingWindowTPMGuard(_default_ledger_path(), max_tpm=effective_tpm)
-    est = estimate_tokens(json.dumps(setup_msg, ensure_ascii=False) + json.dumps(client_msg, ensure_ascii=False))
+        guard = _get_default_guard(effective_tpm)
+    payload_text = json.dumps(setup_msg, ensure_ascii=False) + json.dumps(client_msg, ensure_ascii=False)
+    prompt_bytes = len(payload_text.encode("utf-8", errors="replace"))
+    bpt = guard.current_bytes_per_token()
+    est = estimate_tokens(payload_text, bytes_per_token=bpt)
     res_id, waited_s = guard.acquire(est)
 
     use_persistent = persistent and tool_name == "mud_turn"
@@ -593,8 +718,10 @@ def complete_gemini_live(
                     close_persistent_session()
                 else:
                     close_persistent_session()
-            except HTTPError:
+            except HTTPError as exc:
                 close_persistent_session()
+                if exc.code == 429:
+                    guard.note_rate_limit()
                 raise
             except (OSError, EOFError, json.JSONDecodeError):
                 close_persistent_session()
@@ -613,6 +740,8 @@ def complete_gemini_live(
                 code = 503 if "unavailable" in reason.lower() or "demand" in reason.lower() else (
                     429 if "quota" in reason.lower() or "rate" in reason.lower() or "resource_exhausted" in reason.lower() else 400
                 )
+                if code == 429:
+                    guard.note_rate_limit()
                 raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", code, f"WS close {setup_resp['_ws_close']}: {reason}", email.message.Message(), None)
 
             ws.send_json(client_msg)
@@ -629,14 +758,25 @@ def complete_gemini_live(
                 )
                 keep_open = True
                 session_turns = 1
+        except HTTPError as exc:
+            if exc.code == 429:
+                guard.note_rate_limit()
+            raise
         finally:
             if not keep_open:
                 ws.close()
 
-    total_tokens = usage_meta.get("totalTokenCount")
-    guard.reconcile(res_id, int(total_tokens) if isinstance(total_tokens, int) else None)
+    actual_total = extract_actual_tokens(usage_meta)
+    actual_prompt = usage_meta.get("promptTokenCount") if isinstance(usage_meta, dict) else None
+    guard.reconcile(
+        res_id,
+        actual_total,
+        prompt_bytes=prompt_bytes,
+        actual_prompt_tokens=int(actual_prompt) if isinstance(actual_prompt, int) else None,
+    )
 
     if tool_args is not None:
+        tool_args = _sanitize_tool_args(tool_args, tool_params)
         content_str = json.dumps(tool_args, ensure_ascii=False)
     else:
         raw_text = "".join(transcript_chunks).strip()
@@ -649,10 +789,11 @@ def complete_gemini_live(
         "provider": "Google Live",
         "choices": [{"message": {"role": "assistant", "content": content_str}, "finish_reason": "stop"}],
         "usage": {
-            "prompt_tokens": usage_meta.get("promptTokenCount") or est,
-            "completion_tokens": usage_meta.get("responseTokenCount") or 0,
-            "total_tokens": total_tokens or est,
+            "prompt_tokens": actual_prompt or est,
+            "completion_tokens": (usage_meta.get("responseTokenCount") or 0) if isinstance(usage_meta, dict) else 0,
+            "total_tokens": actual_total or est,
             "tpm_guard_waited_seconds": round(waited_s, 2),
+            "tpm_guard_effective_max": guard.effective_max_tpm,
             "reused_ws_session": reused_session,
             "ws_session_turns": session_turns,
         },

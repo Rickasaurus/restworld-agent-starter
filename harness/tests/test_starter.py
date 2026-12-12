@@ -121,9 +121,29 @@ class StarterTests(unittest.TestCase):
             self.assertLess(guard.max_tpm, 64_000)
             guard.acquire(25_000)
             guard.acquire(25_000)
-            _, waited = guard.acquire(10_000)
+            _, waited = guard.acquire(12_000)
             self.assertGreaterEqual(waited, 65.0)
             self.assertTrue(len(slept) >= 1)
+
+            # Verify smooth pacing & bidirectional calibration keep every 62s window <= 58K
+            now2 = [20_000.0]
+            smooth_guard = SlidingWindowTPMGuard(
+                Path(tmp) / "tpm_smooth.json",
+                max_tpm=58_000,
+                window_seconds=62.0,
+                clock=lambda: now2[0],
+                sleeper=lambda s: now2.__setitem__(0, now2[0] + s),
+            )
+            ts_log: list[tuple[float, int]] = []
+            for _ in range(20):
+                rid, _ = smooth_guard.acquire(4_200)
+                ts_log.append((now2[0], 3_900))
+                smooth_guard.reconcile(rid, 3_900, prompt_bytes=16_000, actual_prompt_tokens=3_850)
+                now2[0] += 0.5
+            for i, (t_end, _) in enumerate(ts_log):
+                win_tok = sum(tok for t, tok in ts_log[: i + 1] if t > t_end - 62.0)
+                self.assertLessEqual(win_tok, 58_000)
+            self.assertGreater(smooth_guard.current_bytes_per_token(), 3.9)
 
         out_schema = to_gemini_schema({"type": "object", "properties": {"command": {"type": "string"}}, "additionalProperties": False})
         self.assertEqual(out_schema["type"], "OBJECT")
