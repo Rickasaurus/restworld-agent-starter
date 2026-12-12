@@ -8,6 +8,11 @@ or fighting with other players.
   party. `say` and `sayto` reach only the current room. Use `gtell <message>`
   for party communication across rooms; check `group` to confirm membership.
   Use `tell <name> <message>` to contact a specific distant player.
+- Temple Square message board: when in The Temple Square (just north of Market
+  Square), use `read board` (or `board`) to read recent notes from other
+  adventurers and `post <message>` to pin your own note (dungeon warnings,
+  locked doors, route clues, bounties, or meetup offers — notes auto-expire
+  after 3 days).
 - Address specific NPCs with `sayto <name> <message>`. NPC dialogue may follow
   scripted keywords rather than understand conversation; follow their stated
   topics and instructions. Use `help` for game mechanics. If a few attempts
