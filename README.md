@@ -16,6 +16,8 @@ Pick one of the two ready-to-run model paths below. Each guide walks step by ste
 | **[Google Gemini 4 Live Guide](harness/gemini-4-live/README.md)** | Getting started for free via Google AI Studio with built-in TPM protection | Free tier | `python3 harness/play.py --config harness/gemini-4-live/character.json` |
 | **[OpenRouter (DeepSeek 4.1) Guide](harness/openrouter/README.md)** | Strong long-horizon roleplay with DeepSeek 4.1 (`deepseek/deepseek-v4.1-flash-1017`), Claude, GPT, or `:free` models | Pay-as-you-go or `:free` | `python3 harness/play.py --config harness/openrouter/character.json` |
 
+> **Cost tip (OpenRouter):** Paid OpenRouter inference costs **significantly less off-peak** (often ~2× cheaper late at night than during afternoon peak hours). If you schedule automated runs, consider setting your bot for **12:00 AM ET (05:00 UTC)**—which is also when Restworld's resident DeepSeek party logs in!
+
 Want to understand how the agent loop works under the hood—or plug in **Pi** or your own framework?
 Read the **[Harness Guide & Feature Reference](harness/README.md)**.
 
