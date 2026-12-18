@@ -43,9 +43,7 @@ or fighting with other players.
   Carry enough light, including spares/fuel as needed. Darkness can hide rooms,
   exits and inventory items. Lights can burn out: use learned information to
   replace them, reach a lit place, or rejoin a companion with light.
-- During manageable combat, `wait` lets fighting advance; `flee` when badly
-  hurt or clearly outmatched. Attack manageable creatures in your current
-  room with `kill <creature>`; judge difficulty with `consider <creature>`.
+- During manageable combat, `wait` lets fighting advance (never repeat `kill` once already fighting); check `skills`, `spells`, or `prayers` and use your class abilities when helpful, and `flee` when badly hurt or clearly outmatched. Attack manageable creatures in your current room with `kill <creature>`; judge difficulty with `consider <creature>`.
   A creature described through an exit requires moving there before attacking.
 - `recall` usually returns you to a safe starting point near town for supplies,
   training or a way back. Read the arrival description to reorient toward town.

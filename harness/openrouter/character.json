@@ -4,7 +4,7 @@
   "gender": "m",
   "race": "Human",
   "provider": "openrouter",
-  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
   "mud_url": "wss://mud.rest-world.com",
   "markup": true,
   "compaction": "llm",
@@ -12,6 +12,9 @@
   "max_turns": 150,
   "max_minutes": 45,
   "context_tokens": 12000,
+  "max_tokens": 1024,
+  "reasoning_effort": "low",
+  "max_session_cost_usd": 0.25,
   "min_turn_seconds": 3.0,
   "temperature": 0.3
 }

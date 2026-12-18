@@ -6,6 +6,7 @@ Pure Python 3.10+ stdlib.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -47,14 +48,26 @@ class Notebook:
     def update(self, patch: dict[str, object] | str | None) -> None:
         if not patch:
             return
+        changed = False
         if isinstance(patch, str):
-            self.data["world"] = patch.strip()[:MAX_SECTION_BYTES]
+            cleaned = patch.strip()[:MAX_SECTION_BYTES]
+            if cleaned:
+                self.data["world"] = cleaned
+                changed = True
         elif isinstance(patch, dict):
             for key in ("world", "actors"):
                 if key in patch and isinstance(patch[key], str):
-                    self.data[key] = patch[key].strip()[:MAX_SECTION_BYTES]
+                    cleaned = patch[key].strip()[:MAX_SECTION_BYTES]
+                    # Guard against accidental empty-string wipes from glitchy model replies.
+                    if cleaned:
+                        self.data[key] = cleaned
+                        changed = True
+        if not changed:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
 
     def render(self) -> str:
         world = self.data["world"] or "(empty)"
@@ -82,10 +95,12 @@ class RollingMemory:
         self.summary = summary.strip()[-MAX_SUMMARY_BYTES:]
         self.compactions += 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(
             json.dumps({"summary": self.summary, "compactions": self.compactions}, indent=2) + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp, self.path)
 
     def render(self) -> str:
         if not self.summary:

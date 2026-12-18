@@ -540,7 +540,7 @@ def _receive_live_turn(
                 for part in mt.get("parts") or []:
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
                         transcript_chunks.append(part["text"])
-            if sc.get("turnComplete") and transcript_chunks:
+            if sc.get("turnComplete"):
                 break
     return tool_args, call_id, transcript_chunks, usage_meta, go_away
 
@@ -667,6 +667,7 @@ def complete_gemini_live(
     transcript_chunks: list[str] = []
     usage_meta: dict[str, Any] = {}
     reused_session = False
+    persistent_sent_bytes = False
     session_turns = 1
 
     # 1. Fast path: reuse existing persistent WebSocket via toolResponse.
@@ -694,6 +695,7 @@ def complete_gemini_live(
                         }
                     }
                 )
+                persistent_sent_bytes = True
                 _PERSISTENT_SESSION.ws.send_json(
                     {
                         "clientContent": {
@@ -730,6 +732,11 @@ def complete_gemini_live(
 
     # 2. Fresh WebSocket path.
     if not reused_session:
+        if persistent_sent_bytes:
+            # Persistent attempt already transmitted bytes that Google may have billed;
+            # acquire a fresh TPM reservation before re-sending the full setup + context.
+            res_id, extra_wait = guard.acquire(est)
+            waited_s += extra_wait
         ws = ws_factory(LIVE_HOST, f"{LIVE_WS_PATH}?key={api_key}", timeout=timeout)
         keep_open = False
         try:
@@ -737,12 +744,17 @@ def complete_gemini_live(
             setup_resp = ws.recv_json()
             if "_ws_close" in setup_resp:
                 reason = setup_resp.get("_ws_reason", "")
-                code = 503 if "unavailable" in reason.lower() or "demand" in reason.lower() else (
-                    429 if "quota" in reason.lower() or "rate" in reason.lower() or "resource_exhausted" in reason.lower() else 400
-                )
+                low = reason.lower()
+                ws_code = setup_resp.get("_ws_close")
+                if "quota" in low or "rate" in low or "resource_exhausted" in low:
+                    code = 429
+                elif "unavailable" in low or "demand" in low or "overload" in low or ws_code in (1001, 1011, 1012, 1013):
+                    code = 503
+                else:
+                    code = 400
                 if code == 429:
                     guard.note_rate_limit()
-                raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", code, f"WS close {setup_resp['_ws_close']}: {reason}", email.message.Message(), None)
+                raise HTTPError(f"wss://{LIVE_HOST}{LIVE_WS_PATH}", code, f"WS close {ws_code}: {reason}", email.message.Message(), None)
 
             ws.send_json(client_msg)
             tool_args, call_id, transcript_chunks, usage_meta, go_away = _receive_live_turn(ws, timeout=timeout)

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Restworld Agent Starter — run your own autonomous character in Midgaard.
 
-Pure Python 3.10+ stdlib. Supports OpenRouter (DeepSeek 4.1, etc.), Google
-Gemini 4 Live (WebSocket + 52K TPM guard), Google AI Studio REST, OpenAI,
-and local Ollama.
+Pure Python 3.10+ stdlib. Supports OpenRouter (DeepSeek 4.1, Muse, :free, etc.),
+FreeAI (auto/coding:free), Google Gemini 4 Live (WebSocket + 58K TPM guard),
+Google AI Studio REST, OpenAI, and local Ollama.
 """
 
 from __future__ import annotations
@@ -31,9 +31,13 @@ from mud_client import MudClient, PROMPT_RE, login_or_create, sanitize_command
 from notebook import NOTEBOOK_INSTRUCTIONS, Notebook, RollingMemory, compact_history
 
 FATAL_HTTP_CODES = {400, 401, 402, 403, 404, 422}
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504, 520, 524, 529}
+MAX_MUD_RECONNECTS = 5
+RECONNECT_BACKOFF_SECONDS = (5.0, 10.0, 20.0, 40.0, 60.0)
 
 PROVIDER_URLS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "freeai": "https://www.freeai.com/api/v1/chat/completions",
     "google": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "gemini-live": "gemini-live://gemini-4-live",
     "openai": "https://api.openai.com/v1/chat/completions",
@@ -42,6 +46,7 @@ PROVIDER_URLS = {
 
 PROVIDER_ENV_KEYS = {
     "openrouter": "OPENROUTER_API_KEY",
+    "freeai": "FREEAI_API_KEY",
     "google": "GEMINI_API_KEY",
     "gemini-live": "GEMINI_API_KEY",
     "openai": "OPENAI_API_KEY",
@@ -78,6 +83,12 @@ def resolve_endpoint(cfg: dict[str, Any]) -> tuple[str, str]:
     return url, api_key
 
 
+def _post_chat_completion(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float = 90.0) -> dict[str, Any]:
+    req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    with urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
 def call_llm(
     *,
     url: str,
@@ -85,9 +96,11 @@ def call_llm(
     model: str,
     messages: list[dict[str, str]],
     temperature: float = 0.3,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
     max_tpm: int | None = None,
     json_mode: bool = True,
+    reasoning_effort: str | None = None,
+    openrouter_provider: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if is_gemini_live_url(url):
         data = complete_gemini_live(
@@ -101,7 +114,9 @@ def call_llm(
             timeout=90.0,
             max_tpm=max_tpm,
         )
-        content = data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"].get("content")
+        if not content or not str(content).strip():
+            raise ValueError("Empty response content from Gemini Live")
         return str(content), data.get("usage") or {}
 
     headers = {"Content-Type": "application/json"}
@@ -118,27 +133,157 @@ def call_llm(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if "openrouter.ai" in host:
+        payload["provider"] = (
+            dict(openrouter_provider)
+            if isinstance(openrouter_provider, dict) and openrouter_provider
+            else {"sort": "price", "data_collection": "allow"}
+        )
+        if reasoning_effort:
+            payload["reasoning"] = {"effort": reasoning_effort, "exclude": True}
+    elif reasoning_effort and "freeai.com" in host:
+        payload["reasoning_effort"] = reasoning_effort
+
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    with urlopen(req, timeout=90) as resp:
-        data = json.load(resp)
-    content = data["choices"][0]["message"]["content"]
+
+    try:
+        data = _post_chat_completion(url, payload, headers, timeout=90.0)
+    except HTTPError as exc:
+        # Some FreeAI / OpenRouter :free endpoints reject response_format with HTTP 400;
+        # retry once as plain JSON so the model can still follow JSON_CONTRACT.
+        if exc.code == 400 and "response_format" in payload:
+            fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+            data = _post_chat_completion(url, fallback_payload, headers, timeout=90.0)
+        else:
+            raise
+
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise ValueError("Missing choices in LLM response")
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    if content is None or not str(content).strip():
+        raise ValueError("Empty content in LLM response (possible reasoning budget exhaustion)")
     return str(content), data.get("usage") or {}
 
 
-def parse_decision(raw: str) -> dict[str, Any]:
+def _repair_json_text(candidate: str) -> dict[str, Any] | None:
+    """Attempt stdlib-only repair for common LLM JSON glitches (curly quotes, trailing commas, raw newlines)."""
+    text = candidate.strip()
+    if not text:
+        return None
+    # 1. Fast path: already valid JSON
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Normalize smart/curly quotes outside or inside JSON keys/strings
+    normalized = (
+        text.replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+    )
+    # Remove trailing commas before } or ]
+    normalized = re.sub(r",\s*([}\]])", r"\1", normalized)
+    # Escape bare newlines inside quoted strings
+    repaired_chars: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in normalized:
+        if escaped:
+            repaired_chars.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            repaired_chars.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            repaired_chars.append(ch)
+            continue
+        if in_string and ch == "\n":
+            repaired_chars.append("\\n")
+            continue
+        if in_string and ch == "\r":
+            continue
+        repaired_chars.append(ch)
+    repaired = "".join(repaired_chars)
+    try:
+        obj = json.loads(repaired)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        return None
+    return None
+
+
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Extract and parse a JSON object from raw LLM output (fast-path raw, then fences, then braces)."""
     text = raw.strip()
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
-    if fenced:
-        text = fenced.group(1)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return {"command": sanitize_command(text.splitlines()[0] if text else "look")}
-    obj = json.loads(text[start : end + 1])
-    cmd = sanitize_command(str(obj.get("command") or "look"))
-    return {"command": cmd or "look", "notebook": obj.get("notebook")}
+    if not text:
+        return None
+    # Fast path BEFORE fence stripping so backticks inside say/notebook strings never break valid JSON.
+    direct = _repair_json_text(text)
+    if direct is not None:
+        return direct
+
+    # Support both single-line and multi-line fenced JSON blocks (prefer last block if prose precedes it).
+    fences = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S | re.I)
+    for block in reversed(fences):
+        parsed = _repair_json_text(block)
+        if parsed is not None:
+            return parsed
+
+    # Scan left-to-right for top-level JSON objects (skipping nested braces inside parsed objects),
+    # then prefer the last object containing "command" (handles prose/reasoning before trailing JSON).
+    decoder = json.JSONDecoder()
+    candidates: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(text):
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end_rel = decoder.raw_decode(text[pos:])
+            if isinstance(obj, dict):
+                candidates.append(obj)
+                idx = pos + max(1, end_rel)
+                continue
+        except json.JSONDecodeError:
+            end = text.rfind("}")
+            if end > pos:
+                parsed = _repair_json_text(text[pos : end + 1])
+                if parsed is not None:
+                    candidates.append(parsed)
+                    break
+        idx = pos + 1
+
+    for obj in reversed(candidates):
+        if "command" in obj:
+            return obj
+    return candidates[-1] if candidates else None
+
+
+def parse_decision(raw: str) -> dict[str, Any]:
+    obj = _extract_json_object(raw)
+    if obj is None:
+        text = raw.strip()
+        return {"command": sanitize_command(text.splitlines()[0] if text else "look") or "look"}
+
+    raw_cmd = obj.get("command")
+    cmd = sanitize_command(str(raw_cmd)) if isinstance(raw_cmd, str) else ""
+    nb = obj.get("notebook")
+    if isinstance(nb, dict) and not any(isinstance(v, str) and v.strip() for v in nb.values()):
+        nb = None
+    elif isinstance(nb, str) and not nb.strip():
+        nb = None
+    return {"command": cmd or "look", "notebook": nb}
 
 
 def build_system_message(base_prompt: str, notebook: Notebook, memory: RollingMemory) -> str:
@@ -148,6 +293,64 @@ def build_system_message(base_prompt: str, notebook: Notebook, memory: RollingMe
     if mem_text:
         sections.append(mem_text)
     return "\n\n".join(s for s in sections if s)
+
+
+def _append_user_message(history: list[dict[str, str]], content: str) -> None:
+    """Append a user observation without creating consecutive [user, user] turns."""
+    text = content.strip()
+    if not text:
+        return
+    if history and history[-1].get("role") == "user":
+        history[-1] = {"role": "user", "content": history[-1]["content"] + "\n\n" + text}
+    else:
+        history.append({"role": "user", "content": text})
+
+
+def _login_and_configure(mud: MudClient, *, cfg: dict[str, Any], name: str, state_dir: Path) -> str:
+    welcome = login_or_create(
+        mud,
+        name=name,
+        state_dir=state_dir,
+        char_class=str(cfg.get("class", "Fighter")),
+        gender=str(cfg.get("gender", "m")),
+        race=str(cfg.get("race", "Human")),
+    )
+    markup_cmd = "markup" if cfg.get("markup", True) else "nomarkup"
+    for init_cmd in (markup_cmd, "autoassist on", "nobattlespam on", "autoloot on", "autogold on"):
+        mud.send(init_cmd)
+        mud.receive(quiet=0.4, timeout=5, wait_for_prompt=True)
+    mud.drain_pending()
+    mud.send("look")
+    return mud.receive(quiet=0.5, timeout=10, wait_for_prompt=True) or welcome
+
+
+def _reconnect_mud(
+    mud: MudClient,
+    *,
+    cfg: dict[str, Any],
+    name: str,
+    state_dir: Path,
+    log_event: Any,
+) -> str | None:
+    """Attempt to reconnect to Restworld after a server restart or dropped socket."""
+    for attempt in range(1, MAX_MUD_RECONNECTS + 1):
+        wait_s = RECONNECT_BACKOFF_SECONDS[min(attempt - 1, len(RECONNECT_BACKOFF_SECONDS) - 1)]
+        print(
+            f"MUD connection lost; reconnecting ({attempt}/{MAX_MUD_RECONNECTS}) in {wait_s:.0f}s...",
+            flush=True,
+        )
+        log_event("mud_reconnect_attempt", attempt=attempt, wait_seconds=wait_s)
+        time.sleep(wait_s)
+        try:
+            mud.close()
+            mud.connect()
+            obs = _login_and_configure(mud, cfg=cfg, name=name, state_dir=state_dir)
+            log_event("mud_reconnected", attempt=attempt)
+            print("Reconnected to Restworld.", flush=True)
+            return obs
+        except (ConnectionError, PermissionError, TimeoutError, OSError, RuntimeError) as exc:
+            log_event("mud_reconnect_failed", attempt=attempt, detail=str(exc)[:200])
+    return None
 
 
 def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
@@ -168,10 +371,17 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
         return 1
     max_turns = max_turns_override or int(cfg.get("max_turns", 150))
     max_minutes = int(cfg.get("max_minutes", 45))
-    min_turn_seconds = max(1.0, float(cfg.get("min_turn_seconds", 3.0)))
+    min_turn_seconds = max(0.5, float(cfg.get("min_turn_seconds", 3.0)))
     context_chars = int(cfg.get("context_tokens", 12000)) * 4
     default_compaction = "extractive" if provider == "gemini-live" else "llm"
     compaction_mode = str(cfg.get("compaction") or default_compaction).lower()
+    max_tokens = int(cfg.get("max_tokens", 1024))
+    default_effort = "low" if provider in ("openrouter", "freeai") else None
+    reasoning_effort = cfg.get("reasoning_effort", default_effort)
+    if isinstance(reasoning_effort, str):
+        reasoning_effort = reasoning_effort.strip() or None
+    openrouter_provider = cfg.get("openrouter_provider") if isinstance(cfg.get("openrouter_provider"), dict) else None
+    max_session_cost_usd = float(cfg.get("max_session_cost_usd", 0.0) or 0.0)
 
     personality_path = (cfg_path.parent / str(cfg.get("personality_file", "personality.md"))).resolve()
     compact = bool(cfg.get("compact_instructions", False))
@@ -199,22 +409,29 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
 
+    session_cost_usd = 0.0
+
     def summarize_evicted(summary_messages: list[dict[str, str]]) -> str:
-        text, _ = call_llm(
+        nonlocal session_cost_usd
+        text, sum_usage = call_llm(
             url=api_url,
             api_key=api_key,
             model=model,
             messages=summary_messages,
             temperature=0.2,
-            max_tokens=320,
+            max_tokens=1024,
             max_tpm=max_tpm,
             json_mode=False,
+            reasoning_effort=reasoning_effort,
+            openrouter_provider=openrouter_provider,
         )
+        if isinstance(sum_usage.get("cost"), (int, float)):
+            session_cost_usd += float(sum_usage["cost"])
         return text
 
-    print(f"Connecting {name} ({model}, compaction={compaction_mode}) to {mud_url} ...", flush=True)
+    print(f"Connecting {name} ({provider}:{model}, compaction={compaction_mode}) to {mud_url} ...", flush=True)
     print(f"Transcript: {log_path}", flush=True)
-    log_event("session", character=name, model=model, mud_url=mud_url, compaction=compaction_mode)
+    log_event("session", character=name, provider=provider, model=model, mud_url=mud_url, compaction=compaction_mode)
 
     deadline = time.monotonic() + max_minutes * 60
     consecutive_429 = 0
@@ -222,20 +439,7 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     consecutive_err = 0
 
     with MudClient(mud_url, invite_token=invite_token) as mud:
-        welcome = login_or_create(
-            mud,
-            name=name,
-            state_dir=state_dir,
-            char_class=str(cfg.get("class", "Fighter")),
-            gender=str(cfg.get("gender", "m")),
-            race=str(cfg.get("race", "Human")),
-        )
-        markup_cmd = "markup" if cfg.get("markup", True) else "nomarkup"
-        for init_cmd in (markup_cmd, "autoassist on", "nobattlespam on", "autoloot on", "autogold on"):
-            mud.send(init_cmd)
-            mud.receive(quiet=0.4, timeout=5)
-        mud.send("look")
-        latest_output = mud.receive(quiet=0.5, timeout=10) or welcome
+        latest_output = _login_and_configure(mud, cfg=cfg, name=name, state_dir=state_dir)
         print(latest_output.strip(), flush=True)
 
         history: list[dict[str, str]] = [{"role": "user", "content": latest_output}]
@@ -243,6 +447,13 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
         for turn in range(1, max_turns + 1):
             if time.monotonic() >= deadline:
                 print(f"Reached max_minutes ({max_minutes}m). Stopping cleanly.", flush=True)
+                break
+            if max_session_cost_usd > 0 and session_cost_usd >= max_session_cost_usd:
+                print(
+                    f"Reached max_session_cost_usd (${session_cost_usd:.4f} >= ${max_session_cost_usd:.4f}). Stopping cleanly.",
+                    flush=True,
+                )
+                log_event("budget_cap_reached", session_cost_usd=round(session_cost_usd, 6), cap=max_session_cost_usd)
                 break
             turn_start = time.monotonic()
 
@@ -267,16 +478,21 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
                     model=model,
                     messages=messages,
                     temperature=float(cfg.get("temperature", 0.3)),
+                    max_tokens=max_tokens,
                     max_tpm=max_tpm,
+                    reasoning_effort=reasoning_effort,
+                    openrouter_provider=openrouter_provider,
                 )
                 consecutive_429 = 0
                 consecutive_err = 0
+                if isinstance(usage.get("cost"), (int, float)):
+                    session_cost_usd += float(usage["cost"])
             except HTTPError as exc:
                 log_event("http_error", code=exc.code, detail=str(exc)[:200])
                 if exc.code in FATAL_HTTP_CODES:
                     print(f"Fatal API error HTTP {exc.code}; stopping cleanly.", flush=True)
                     break
-                if exc.code in (429, 503, 529):
+                if exc.code in RETRYABLE_HTTP_CODES:
                     consecutive_429 += 1
                     total_429 += 1
                     if consecutive_429 >= 3 or total_429 >= 10:
@@ -295,10 +511,11 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
                     break
                 time.sleep(min(30.0, 2.0 * (2 ** (consecutive_err - 1))))
                 continue
-            except (URLError, TimeoutError, OSError, KeyError, ValueError) as exc:
+            except (URLError, TimeoutError, EOFError, OSError, KeyError, ValueError) as exc:
                 log_event("error", detail=str(exc)[:200])
                 consecutive_err += 1
                 if consecutive_err >= 6:
+                    print(f"Stopping cleanly after {consecutive_err} consecutive inference errors: {exc}", flush=True)
                     break
                 time.sleep(min(30.0, 2.0 * (2 ** (consecutive_err - 1))))
                 continue
@@ -310,8 +527,21 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
             log_event("turn", turn=turn, command=cmd, usage=usage)
             print(f"\n[T{turn:03d}] > {cmd}", flush=True)
 
-            mud.send(cmd)
-            out = mud.receive(quiet=0.5, timeout=12)
+            try:
+                ambient = mud.drain_pending()
+                mud.send(cmd)
+                out = mud.receive(quiet=0.5, timeout=12, wait_for_prompt=True)
+                if ambient.strip():
+                    out = ambient.strip() + "\n" + out
+            except (ConnectionError, TimeoutError, OSError) as exc:
+                log_event("mud_disconnect", turn=turn, detail=str(exc)[:200])
+                reconnected_obs = _reconnect_mud(mud, cfg=cfg, name=name, state_dir=state_dir, log_event=log_event)
+                if reconnected_obs is None:
+                    print("Could not reconnect to Restworld; stopping cleanly.", flush=True)
+                    break
+                _append_user_message(history, "[Reconnected after server restart]\n" + reconnected_obs)
+                continue
+
             log_event("game_output", turn=turn, text=out)
             print(out.strip(), flush=True)
 
@@ -328,7 +558,7 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
             if "sure" in reply.lower():
                 mud.send("y")
                 mud.receive(quiet=0.5, timeout=3)
-        except ConnectionError:
+        except (ConnectionError, OSError):
             pass
 
     print(f"Session finished. Log saved to {log_path}", flush=True)

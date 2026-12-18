@@ -183,14 +183,58 @@ class MudClient:
                 out.extend(payload)
         return bytes(out)
 
-    def receive(self, *, until: str | None = None, quiet: float = 0.5, timeout: float = 12.0) -> str:
-        """Read from the MUD until regex `until` matches or output is quiet for `quiet` seconds."""
+    def drain_pending(self) -> str:
+        """Non-blocking drain of unsolicited async MUD text buffered before the next command."""
+        if self.sock is None:
+            return ""
+        raw_out = bytearray()
+        if self._is_ws and self._ws_buf:
+            pulled = self._pop_ws_payload()
+            if pulled:
+                raw_out.extend(pulled)
+        while True:
+            has_ssl_pending = isinstance(self.sock, ssl.SSLSocket) and self.sock.pending() > 0
+            if not has_ssl_pending:
+                ready, _, _ = select.select([self.sock], [], [], 0.0)
+                if not ready:
+                    break
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                if raw_out:
+                    break
+                raise ConnectionError("Disconnected from MUD")
+            if self._is_ws:
+                self._ws_buf.extend(chunk)
+                pulled = self._pop_ws_payload()
+                if pulled:
+                    raw_out.extend(pulled)
+            else:
+                raw_out.extend(chunk)
+        if not raw_out:
+            return ""
+        return strip_ansi(IAC_RE.sub(b"", bytes(raw_out)).decode("utf-8", errors="replace"))
+
+    def receive(
+        self,
+        *,
+        until: str | None = None,
+        quiet: float = 0.5,
+        timeout: float = 12.0,
+        wait_for_prompt: bool = False,
+    ) -> str:
+        """Read from the MUD until regex `until` matches, prompt settles, or output is quiet.
+
+        When `wait_for_prompt=True`, waits up to `timeout` for a game status prompt (`PROMPT_RE`)
+        to arrive (then settles briefly for `min(quiet, 0.25)`s for any trailing lines) so async
+        ticks or slow room renders never shift responses one turn late.
+        """
         if self.sock is None:
             raise ConnectionError("Not connected")
         rx = re.compile(until, re.I) if until else None
         raw_out = bytearray()
         deadline = time.monotonic() + timeout
         last_data = time.monotonic()
+        prompt_settle = min(quiet, 0.25)
 
         while True:
             if self._is_ws and self._ws_buf:
@@ -205,16 +249,28 @@ class MudClient:
             now = time.monotonic()
             if now >= deadline:
                 return text
-            if raw_out and (now - last_data) >= quiet and rx is None:
-                return text
+            if raw_out and rx is None:
+                if wait_for_prompt:
+                    has_prompt = bool(PROMPT_RE.search(text))
+                    if has_prompt and (now - last_data) >= prompt_settle:
+                        return text
+                    if not has_prompt and (now - last_data) >= max(quiet, 2.0):
+                        return text
+                elif (now - last_data) >= quiet:
+                    return text
 
             wait = min(0.25, max(0.02, deadline - now))
             has_ssl_pending = isinstance(self.sock, ssl.SSLSocket) and self.sock.pending() > 0
             if not has_ssl_pending:
                 ready, _, _ = select.select([self.sock], [], [], wait)
                 if not ready:
-                    if raw_out and (time.monotonic() - last_data) >= quiet:
-                        if rx is None or rx.search(text):
+                    if raw_out and rx is None:
+                        idle = time.monotonic() - last_data
+                        if wait_for_prompt:
+                            has_prompt = bool(PROMPT_RE.search(text))
+                            if (has_prompt and idle >= prompt_settle) or (not has_prompt and idle >= max(quiet, 2.0)):
+                                return text
+                        elif idle >= quiet:
                             return text
                     continue
             chunk = self.sock.recv(4096)

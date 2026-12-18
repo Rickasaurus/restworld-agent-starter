@@ -1,0 +1,19 @@
+{
+  "name": "Quirk",
+  "class": "Mage",
+  "gender": "m",
+  "race": "Human",
+  "provider": "freeai",
+  "model": "auto/coding:free",
+  "mud_url": "wss://mud.rest-world.com",
+  "markup": true,
+  "compaction": "llm",
+  "personality_file": "personality.md",
+  "max_turns": 400,
+  "max_minutes": 90,
+  "context_tokens": 16000,
+  "max_tokens": 1024,
+  "reasoning_effort": "low",
+  "min_turn_seconds": 1.5,
+  "temperature": 0.4
+}

@@ -275,6 +275,128 @@ class StarterTests(unittest.TestCase):
         finally:
             close_persistent_session()
 
+    def test_freeai_preset_endpoint_and_http_400_fallback(self) -> None:
+        from urllib.error import HTTPError
+        import email.message
+
+        cfg_path = ROOT / "freeai" / "character.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["provider"], "freeai")
+        self.assertEqual(cfg["model"], "auto/coding:free")
+        self.assertTrue((cfg_path.parent / cfg["personality_file"]).is_file())
+        self.assertTrue((ROOT / "freeai" / "README.md").is_file())
+
+        with mock.patch.dict(os.environ, {"FREEAI_API_KEY": "fai_test_key"}, clear=False):
+            url, key = play.resolve_endpoint(cfg)
+            self.assertEqual(url, "https://www.freeai.com/api/v1/chat/completions")
+            self.assertEqual(key, "fai_test_key")
+
+        # Verify HTTP 400 on response_format retries once without response_format and sends reasoning_effort
+        seen_payloads: list[dict] = []
+
+        def fake_post(url_arg, payload, headers, timeout=90.0):
+            seen_payloads.append(dict(payload))
+            if len(seen_payloads) == 1:
+                raise HTTPError(url_arg, 400, "request_rejected", email.message.Message(), None)
+            return {"choices": [{"message": {"content": '{"command": "look"}'}}], "usage": {"total_tokens": 42}}
+
+        with mock.patch.object(play, "_post_chat_completion", side_effect=fake_post):
+            content, usage = play.call_llm(
+                url="https://www.freeai.com/api/v1/chat/completions",
+                api_key="fai_test_key",
+                model="auto/coding:free",
+                messages=[{"role": "user", "content": "hi"}],
+                reasoning_effort="low",
+            )
+        self.assertEqual(content, '{"command": "look"}')
+        self.assertEqual(usage["total_tokens"], 42)
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0]["response_format"], {"type": "json_object"})
+        self.assertEqual(seen_payloads[0]["reasoning_effort"], "low")
+        self.assertNotIn("response_format", seen_payloads[1])
+
+    def test_openrouter_payload_includes_price_routing_and_reasoning_effort(self) -> None:
+        seen: list[dict] = []
+
+        def fake_post(url_arg, payload, headers, timeout=90.0):
+            seen.append(dict(payload))
+            return {"choices": [{"message": {"content": '{"command": "north"}'}}], "usage": {"cost": 0.0002}}
+
+        with mock.patch.object(play, "_post_chat_completion", side_effect=fake_post):
+            content, usage = play.call_llm(
+                url="https://openrouter.ai/api/v1/chat/completions",
+                api_key="sk-or-test",
+                model="deepseek/deepseek-v4.1-flash-1214",
+                messages=[{"role": "user", "content": "hi"}],
+                reasoning_effort="low",
+            )
+        self.assertEqual(content, '{"command": "north"}')
+        self.assertEqual(usage["cost"], 0.0002)
+        self.assertEqual(seen[0]["provider"], {"sort": "price", "data_collection": "allow"})
+        self.assertEqual(seen[0]["reasoning"], {"effort": "low", "exclude": True})
+
+    def test_json_repair_and_notebook_anti_wipe_and_user_merge(self) -> None:
+        # Backticks inside a valid JSON say command must not break fast-path parsing
+        d_bt = play.parse_decision('{"command": "say Check ```look``` here"}')
+        self.assertEqual(d_bt["command"], "say Check ```look``` here")
+        # Curly quotes & trailing comma repair
+        d_fix = play.parse_decision('{“command”: “east”, “notebook”: {“world”: “At gate”,},}')
+        self.assertEqual(d_fix["command"], "east")
+        self.assertEqual(d_fix["notebook"]["world"], "At gate")
+        # Prose followed by trailing JSON and empty notebook stripped
+        d_trail = play.parse_decision('Thinking out loud...\n{"command": "score", "notebook": {"world": "", "actors": "   "}}')
+        self.assertEqual(d_trail["command"], "score")
+        self.assertIsNone(d_trail["notebook"])
+        # Earlier JSON mention followed by trailing actual decision with nested notebook
+        d_multi = play.parse_decision('Not {"command": "north"}; instead: {"command": "south", "notebook": {"world": "South Gate"}}')
+        self.assertEqual(d_multi["command"], "south")
+        self.assertEqual(d_multi["notebook"]["world"], "South Gate")
+        # Single-line fence
+        d_fence = play.parse_decision('```json {"command": "west"} ```')
+        self.assertEqual(d_fence["command"], "west")
+
+        # Notebook anti-wipe guard preserves non-empty sections on empty patch
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "nb.json"
+            nb = Notebook(p)
+            nb.update({"world": "Temple Square", "actors": "Rovan - Fighter"})
+            nb.update({"world": "", "actors": "   "})
+            self.assertEqual(nb.data["world"], "Temple Square")
+            self.assertEqual(nb.data["actors"], "Rovan - Fighter")
+
+        # Prevent consecutive [user, user] turns on reconnect
+        hist = [{"role": "user", "content": "Room A"}]
+        play._append_user_message(hist, "Reconnected to Room A")
+        self.assertEqual(len(hist), 1)
+        self.assertIn("Room A", hist[0]["content"])
+        self.assertIn("Reconnected", hist[0]["content"])
+
+    def test_gemini_live_setup_overload_maps_to_503(self) -> None:
+        from urllib.error import HTTPError
+        from gemini_live_adapter import SlidingWindowTPMGuard, close_persistent_session, complete_gemini_live
+
+        class OverloadWS:
+            def __init__(self, host, path, timeout=60.0) -> None:
+                pass
+            def send_json(self, obj: dict) -> None:
+                pass
+            def recv_json(self) -> dict:
+                return {"_ws_close": 1013, "_ws_reason": "Try again later"}
+            def close(self) -> None:
+                pass
+
+        close_persistent_session()
+        with tempfile.TemporaryDirectory() as td:
+            guard = SlidingWindowTPMGuard(Path(td) / "tpm.json", max_tpm=58_000)
+            with self.assertRaises(HTTPError) as ctx:
+                complete_gemini_live(
+                    {"model": "gemini-4-live", "messages": [{"role": "user", "content": "hi"}]},
+                    api_key="k",
+                    guard=guard,
+                    ws_factory=OverloadWS,
+                )
+            self.assertEqual(ctx.exception.code, 503)
+
 
 if __name__ == "__main__":
     unittest.main()

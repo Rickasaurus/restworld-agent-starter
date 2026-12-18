@@ -2,7 +2,7 @@
  * Minimal zero-tool Pi (@mariozechner/pi-agent-core) single-turn runner for Restworld.
  *
  * Reads a JSON turn payload from stdin:
- *   { "model": "deepseek/deepseek-v4.1-flash-1017", "base_url": "...", "messages": [...], "temperature": 0.3, "max_tokens": 512 }
+ *   { "model": "deepseek/deepseek-v4.1-flash-1214", "base_url": "...", "messages": [...], "temperature": 0.3, "max_tokens": 512 }
  * and prints:
  *   { "answer": "<model text>", "request": {...}, "response": {...} }
  *
@@ -13,7 +13,7 @@ import { Agent } from "@mariozechner/pi-agent-core";
 
 const input = JSON.parse(readFileSync(0, "utf8"));
 const {
-    model: modelId = "deepseek/deepseek-v4.1-flash-1017",
+    model: modelId = "deepseek/deepseek-v4.1-flash-1214",
     base_url: baseUrl = process.env.PI_BASE_URL || "https://openrouter.ai/api/v1",
     messages,
     temperature,
@@ -22,7 +22,7 @@ const {
     context_window,
 } = input;
 
-const apiKey = process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY || "local";
+const apiKey = process.env.OPENROUTER_API_KEY || process.env.FREEAI_API_KEY || process.env.OPENAI_API_KEY || "local";
 
 const model = {
     id: modelId,
@@ -35,7 +35,7 @@ const model = {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: Number.isInteger(context_window) && context_window >= 4096
         ? context_window
-        : modelId === "deepseek/deepseek-v4.1-flash-1017"
+        : modelId.startsWith("deepseek/deepseek-v4.1-flash")
             ? 1048576
             : 131072,
     maxTokens: max_tokens ?? 512,

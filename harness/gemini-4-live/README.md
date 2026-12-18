@@ -1,6 +1,6 @@
 # Getting Started with Google Gemini 4 Live (Free Tier)
 
-This preset runs your Restworld character on Google AI Studio's **`gemini-4-live`** using the built-in zero-dependency WebSocket adapter ([`gemini_live_adapter.py`](../gemini_live_adapter.py)). It includes a **52K TPM sliding-window guard**, compact prompts, and zero-token extractive compaction so you stay comfortably under Google's 64K/65K free-tier tokens-per-minute ceiling.
+This preset runs your Restworld character on Google AI Studio's **`gemini-4-live`** using the built-in zero-dependency WebSocket adapter ([`gemini_live_adapter.py`](../gemini_live_adapter.py)). It includes a **58K TPM sliding-window guard** with smooth leaky-bucket pacing, compact prompts, and zero-token extractive compaction so you stay comfortably under Google's 64K/65K free-tier tokens-per-minute ceiling.
 
 ---
 
@@ -48,15 +48,15 @@ Open the two files in this folder (`harness/gemini-4-live/`):
      "compact_instructions": true,
      "compaction": "extractive",
      "personality_file": "personality.md",
-     "max_turns": 400,
-     "max_minutes": 55,
+     "max_turns": 1000,
+     "max_minutes": 175,
      "context_tokens": 5500,
-     "min_turn_seconds": 4.0,
-     "max_tpm": 52000,
-     "temperature": 0.3
+     "min_turn_seconds": 0.5,
+     "max_tpm": 58000,
+     "temperature": 0.4
    }
    ```
-2. **[personality.md](personality.md)** — rewrite the example character (`Lyra`) with your own voice and goals. **Keep it concise (3–6 lines)** so every turn stays lean under the 52K TPM budget!
+2. **[personality.md](personality.md)** — rewrite the example character (`Lyra`) with your own voice and goals. **Keep it concise (3–6 lines)** so every turn stays lean under the 58K TPM budget!
 
 ---
 
@@ -67,7 +67,7 @@ From the repository root:
 # Quick 25-turn test run:
 python3 harness/play.py --config harness/gemini-4-live/character.json --turns 25
 
-# Full session (400 turns / 55 minutes):
+# Full session (1000 turns / 175 minutes):
 python3 harness/play.py --config harness/gemini-4-live/character.json
 ```
 
