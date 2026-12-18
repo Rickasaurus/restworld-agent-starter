@@ -14,7 +14,8 @@ New here? Start with one of the step-by-step provider guides:
 | Feature | Default | Why It's Enabled by Default |
 | --- | --- | --- |
 | **Native Agent Markup (`markup`)** | `true` | Tells CoffeeMUD to send clean plain-text semantic markers (`# `, `[item]`, `[player]`, `[npc]`, `*`) with **zero ANSI escape bytes**—saves LLM tokens and eliminates brittle regex/color parsing. |
-| **Pinned Persistent Notebook** | Always on (`state/<name>/notebook.json`) | Keeps your character's `world` (routes, quests, gear) and `actors` (other players, promises, NPCs) notes **pinned in the system message on every turn** with atomic writes and an anti-wipe guard so glitchy empty replies never erase saved notes. |
+| **Pinned Persistent Notebook** | Always on (`state/<name>/notebook.json`) | Keeps your character's `world` (routes, quests, gear) and `actors` (other players, promises, NPCs) notes pinned in `messages[0]` (frozen between compactions so edits never bust KV prefix caches or rotate Gemini Live WebSockets), with atomic writes and an anti-wipe guard so glitchy empty replies never erase saved notes. |
+| **Stall Nudge, Loop Brake & Wind-Down** | `hard_loop_threshold: 12`, 5-turn wind-down | Nudges the bot when actions repeat without progress, stops cleanly if stuck repeating the exact same command 12× in a row (exempting HP/mana recovery), and gives a 5-turn logoff heads-up so your character can say goodbye and move to a safe spot. |
 | **Rolling History Compaction** | `"llm"` (OpenRouter / FreeAI) / `"extractive"` (Gemini Live) | Instead of silently forgetting everything older than the sliding window, aged-out turns are folded into `state/<name>/memory.json` and pinned alongside your notebook. OpenRouter/FreeAI use a short LLM summary call (`max_tokens: 1024`, automatic fallback to extractive digest); Gemini Live uses a zero-token extractive digest to protect the 64K TPM limit. |
 | **Behavior + How-to-Play Prompt Stack** | Auto-loaded from `prompts/` | Separates *who your character is* (`personality.md`) from *how to roleplay/socialize without looping* (`prompts/behavior.md`) and *CoffeeMUD command mechanics* (`prompts/how-to-play.md`). `compact_instructions: true` swaps in the compact variants automatically for TPM-capped models. |
 | **Prompt-Synced MUD I/O & Auto-Reconnect** | Always on | Drains unsolicited async MUD text right before sending and waits for the game prompt to settle (eliminating 1-turn-late desync). Automatically reconnects and re-logs in (up to 5 attempts with backoff) if the MUD restarts mid-session. |
@@ -82,6 +83,7 @@ All fields supported in `character.json`:
 | `reasoning_effort` | `"low"` | Reasoning effort (`"low"` default on `openrouter`/`freeai`; `null` to omit) |
 | `max_session_cost_usd` | `0.25` | Optional spend cap in USD (stops cleanly when OpenRouter `usage.cost` reaches cap; `0` disables) |
 | `openrouter_provider` | `{"sort": "price", "data_collection": "allow"}` | Optional OpenRouter `provider` routing overrides |
+| `hard_loop_threshold` | `12` | Stop cleanly if the exact same command repeats N times in a row (`0` disables) |
 | `min_turn_seconds` | `3.0` | Minimum delay between turns for polite pacing |
 | `max_tpm` | `58000` | (`gemini-live` only) Sliding-window TPM cap (hard-capped at `60000`) |
 | `temperature` | `0.3` | Sampling temperature |

@@ -9,6 +9,7 @@ Google AI Studio REST, OpenAI, and local Ollama.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import os
 import re
@@ -286,9 +287,89 @@ def parse_decision(raw: str) -> dict[str, Any]:
     return {"command": cmd or "look", "notebook": nb}
 
 
-def build_system_message(base_prompt: str, notebook: Notebook, memory: RollingMemory) -> str:
-    """Pin live Notebook and compacted RollingMemory into the system message every turn."""
-    sections = [base_prompt.strip(), notebook.render().strip()]
+_PROGRESS_RE = re.compile(
+    r"you (?:gain \d+ experience|are now a level|advance to level|feel (?:stronger|wiser|healthier|"
+    r"more agile|smarter|more charismatic)|(?:get|give|buy|sell|put on|wield|unlock|open|learn)\b)"
+    r"|teaches you|is DEAD!!",
+    re.I,
+)
+_HP_MANA_RE = re.compile(r"<(\d+)/(\d+)hp\s+(\d+)/(\d+)m", re.I)
+
+
+class LoopGuard:
+    """Lightweight stall nudge + hard-loop brake to prevent burning turns/credits while stuck."""
+
+    def __init__(self, *, window: int = 12, hard_limit: int = 12) -> None:
+        self.window = max(4, int(window))
+        self.hard_limit = max(0, int(hard_limit))
+        self.recent: deque[tuple[str, str, str]] = deque(maxlen=self.window)
+        self._last_cmd = ""
+        self._streak = 0
+
+    def observe(self, command: str, output: str) -> tuple[str | None, str | None]:
+        """Record one turn's command and output. Returns `(hard_stop_reason, stall_nudge)`."""
+        norm_cmd = command.strip().casefold()
+        norm_out = " ".join(PROMPT_RE.sub("", output).split())
+        self.recent.append((norm_cmd, norm_out, output))
+
+        if norm_cmd and norm_cmd == self._last_cmd:
+            self._streak += 1
+        else:
+            self._last_cmd = norm_cmd
+            self._streak = 1
+
+        # Exempt waiting/resting while HP or mana is actively recovering.
+        hp_mana = _HP_MANA_RE.findall(output)
+        recovering = False
+        if len(self.recent) >= 2 and all(c in {"wait", "rest", "sleep", "wake", "score"} for c, _, _ in self.recent):
+            first_hm = _HP_MANA_RE.findall(self.recent[0][2])
+            if first_hm and hp_mana and (
+                int(hp_mana[-1][0]) > int(first_hm[0][0]) or int(hp_mana[-1][2]) > int(first_hm[0][2])
+            ):
+                recovering = True
+
+        if self.hard_limit and self._streak >= self.hard_limit and not recovering:
+            return f"hard_command_loop:{norm_cmd}x{self._streak}", None
+
+        if len(self.recent) < self.window:
+            return None, None
+        if recovering or any(_PROGRESS_RE.search(raw) for _, _, raw in self.recent):
+            return None, None
+
+        cmds = [c for c, _, _ in self.recent]
+        outs = [o for _, o, _ in self.recent]
+        repeated = len(set(outs)) <= 3 or (len(set(cmds)) <= 5 and len(set(outs)) <= 7)
+        if not repeated:
+            return None, None
+
+        self.recent.clear()
+        nudge = (
+            "[Harness notice] Your recent actions are repeating without progress. "
+            "Check `look`, `exits`, or `inventory`, and try a genuinely different direction, target, or approach."
+        )
+        return None, nudge
+
+
+def winddown_notice(turns_remaining: int, *, max_turns: int, seconds_remaining: float | None = None) -> str | None:
+    """Return a graceful logoff warning during the final 5 turns (or final 60s)."""
+    if max_turns >= 10 and 1 <= turns_remaining <= 5:
+        unit = "turn" if turns_remaining == 1 else "turns"
+        return (
+            f"[Session notice] You will need to log off in {turns_remaining} {unit}. "
+            "Wrap up what you are doing, say goodbye if appropriate, and move to a safe spot."
+        )
+    if seconds_remaining is not None and 0 < seconds_remaining <= 60.0:
+        return (
+            "[Session notice] You will need to log off in about a minute. "
+            "Wrap up what you are doing, say goodbye if appropriate, and move to a safe spot."
+        )
+    return None
+
+
+def build_system_message(base_prompt: str, notebook: Notebook | str, memory: RollingMemory) -> str:
+    """Build the system message from base prompt, a pinned notebook snapshot, and rolling memory."""
+    nb_text = notebook.render().strip() if isinstance(notebook, Notebook) else str(notebook).strip()
+    sections = [base_prompt.strip(), nb_text]
     mem_text = memory.render().strip()
     if mem_text:
         sections.append(mem_text)
@@ -382,6 +463,7 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
         reasoning_effort = reasoning_effort.strip() or None
     openrouter_provider = cfg.get("openrouter_provider") if isinstance(cfg.get("openrouter_provider"), dict) else None
     max_session_cost_usd = float(cfg.get("max_session_cost_usd", 0.0) or 0.0)
+    hard_loop_threshold = int(cfg.get("hard_loop_threshold", 12))
 
     personality_path = (cfg_path.parent / str(cfg.get("personality_file", "personality.md"))).resolve()
     compact = bool(cfg.get("compact_instructions", False))
@@ -437,6 +519,12 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
     consecutive_429 = 0
     total_429 = 0
     consecutive_err = 0
+    loop_guard = LoopGuard(hard_limit=hard_loop_threshold)
+    # Keep messages[0] byte-identical between compaction boundaries so KV prefix caches
+    # and persistent Gemini Live WebSockets are never invalidated by mid-cycle notebook edits.
+    pinned_notebook = notebook.render()
+    sys_text = build_system_message(base_system_prompt, pinned_notebook, memory)
+    time_winddown_sent = False
 
     with MudClient(mud_url, invite_token=invite_token) as mud:
         latest_output = _login_and_configure(mud, cfg=cfg, name=name, state_dir=state_dir)
@@ -457,7 +545,6 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
                 break
             turn_start = time.monotonic()
 
-            sys_text = build_system_message(base_system_prompt, notebook, memory)
             history_budget = max(2400, context_chars - len(sys_text))
             history, did_compact = compact_history(
                 history,
@@ -468,7 +555,8 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
             )
             if did_compact:
                 log_event("compaction", turn=turn, mode=compaction_mode, summary_chars=len(memory.summary))
-                sys_text = build_system_message(base_system_prompt, notebook, memory)
+                pinned_notebook = notebook.render()
+                sys_text = build_system_message(base_system_prompt, pinned_notebook, memory)
 
             messages = [{"role": "system", "content": sys_text}, *history]
             try:
@@ -545,8 +633,34 @@ def run(cfg_path: Path, *, max_turns_override: int | None = None) -> int:
             log_event("game_output", turn=turn, text=out)
             print(out.strip(), flush=True)
 
-            history.append({"role": "assistant", "content": json.dumps({"command": cmd})})
-            history.append({"role": "user", "content": out})
+            hard_stop, stall_nudge = loop_guard.observe(cmd, out)
+            if hard_stop:
+                print(f"Stopping cleanly on repeated command loop ({hard_stop}).", flush=True)
+                log_event("hard_loop_stop", turn=turn, reason=hard_stop)
+                break
+
+            obs_for_history = out
+            if stall_nudge:
+                log_event("stall_nudge", turn=turn)
+                obs_for_history = obs_for_history.rstrip() + "\n\n" + stall_nudge
+
+            turns_left = max_turns - turn
+            secs_left = deadline - time.monotonic()
+            wd = winddown_notice(
+                turns_left,
+                max_turns=max_turns,
+                seconds_remaining=None if time_winddown_sent else secs_left,
+            )
+            if wd:
+                if turns_left > 5:
+                    time_winddown_sent = True
+                obs_for_history = obs_for_history.rstrip() + "\n\n" + wd
+
+            kept_assistant: dict[str, Any] = {"command": cmd}
+            if decision.get("notebook"):
+                kept_assistant["notebook"] = decision["notebook"]
+            history.append({"role": "assistant", "content": json.dumps(kept_assistant)})
+            history.append({"role": "user", "content": obs_for_history})
 
             elapsed = time.monotonic() - turn_start
             if elapsed < min_turn_seconds:

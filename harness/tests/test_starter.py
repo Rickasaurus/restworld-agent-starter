@@ -397,6 +397,51 @@ class StarterTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, 503)
 
+    def test_loop_guard_winddown_and_frozen_notebook_prefix(self) -> None:
+        # 1. Stall nudge fires after 12 alternating no-progress turns; hard loop stops after 12 identical turns
+        guard = play.LoopGuard(window=6, hard_limit=5)
+        nudge = None
+        for i in range(6):
+            cmd = "east" if i % 2 == 0 else "west"
+            hard, nudge = guard.observe(cmd, "The door is locked.\n<20/20hp 100/100m 100/100mv>")
+            self.assertIsNone(hard)
+        self.assertIsNotNone(nudge)
+        self.assertIn("repeating without progress", nudge)
+
+        hard_guard = play.LoopGuard(window=12, hard_limit=4)
+        for i in range(3):
+            hard, _ = hard_guard.observe("north", "Alas, you cannot go that way.")
+            self.assertIsNone(hard)
+        hard, _ = hard_guard.observe("north", "Alas, you cannot go that way.")
+        self.assertEqual(hard, "hard_command_loop:northx4")
+
+        # Waiting while HP recovers is exempt from hard-loop stop
+        heal_guard = play.LoopGuard(window=4, hard_limit=3)
+        for hp in (10, 12, 14, 16):
+            hard, nudge = heal_guard.observe("wait", f"You rest.\n<{hp}/20hp 100/100m 100/100mv>")
+            self.assertIsNone(hard)
+            self.assertIsNone(nudge)
+
+        # 2. Graceful winddown notice on final 5 turns (and final 60s)
+        self.assertIsNone(play.winddown_notice(6, max_turns=150))
+        self.assertIn("5 turns", play.winddown_notice(5, max_turns=150))
+        self.assertIn("1 turn.", play.winddown_notice(1, max_turns=150))
+        self.assertIsNone(play.winddown_notice(3, max_turns=5))  # short test sessions don't spam winddown
+        self.assertIn("about a minute", play.winddown_notice(20, max_turns=150, seconds_remaining=45.0))
+
+        # 3. Frozen notebook snapshot keeps build_system_message byte-identical across mid-cycle notebook edits
+        with tempfile.TemporaryDirectory() as tmp:
+            nb = Notebook(Path(tmp) / "nb.json")
+            nb.update({"world": "Temple Square"})
+            mem = RollingMemory(Path(tmp) / "mem.json")
+            pinned = nb.render()
+            sys_before = play.build_system_message("BASE", pinned, mem)
+            nb.update({"world": "Temple Square + Sewer Entrance"})
+            sys_mid_cycle = play.build_system_message("BASE", pinned, mem)
+            self.assertEqual(sys_before, sys_mid_cycle)
+            sys_after_compact = play.build_system_message("BASE", nb.render(), mem)
+            self.assertIn("Sewer Entrance", sys_after_compact)
+
 
 if __name__ == "__main__":
     unittest.main()
